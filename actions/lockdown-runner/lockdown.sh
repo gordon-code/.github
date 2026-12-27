@@ -72,8 +72,21 @@ found=0
 pgrep -u 0 -x 'dockerd|containerd|podman|buildkitd|crio' >/dev/null || found=$?
 ((found == 1)) || fail "a container daemon is still running"
 
+# The images let everyone write to hundreds of thousands of files in /usr and /opt,
+# and to a few in /var/lib/gems.
+# Changing all their permissions takes minutes; a read-only mount takes no time.
+# --bind leaves out mounts below the folder, so a writable one there gets covered too.
+folders=(/usr /opt)
+[[ ! -d /var/lib/gems ]] || folders+=(/var/lib/gems)
+for dir in "${folders[@]}"; do
+  sudo mount --bind -o ro "$dir" "$dir" || fail "could not make $dir read-only"
+  # Later mounts are listed later, and the last one on a folder is the one in use.
+  options="$(awk -v dir="$dir" '$5 == dir { options = $6 } END { print options }' /proc/self/mountinfo)"
+  [[ ",$options," == *,ro,* ]] || fail "$dir is still writable"
+done
+
 # Root lists the user's rules, because a failed listing by the user proves nothing.
 rules="$(sudo env LC_ALL=C bash -c 'truncate -s 0 /etc/sudoers.d/runner; sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
 [[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons and sudo are closed."
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to system folders and sudo are closed."

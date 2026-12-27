@@ -56,6 +56,8 @@ jobs:
     name: Action (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
+    env:
+      WRITABLE_FOLDERS: /usr/share /usr/share/dbus-1/system-services /usr/local/bin /opt
     strategy:
       fail-fast: false
       matrix:
@@ -90,6 +92,20 @@ jobs:
           done
           [[ -n "$dump" ]]
           echo "A crashed process left a dump this user can read"
+
+          for dir in $WRITABLE_FOLDERS; do
+            test -w "$dir"
+          done
+          echo "This user can write to the system folders"
+
+      # A read-only mount on /usr alone would leave the mount inside it writable.
+      - name: Add more writable system folders
+        run: |
+          sudo install -d -m 0777 /var/lib/gems/writable
+          touch /var/lib/gems/writable/file
+          sudo mkdir /usr/share/writable-mount
+          sudo mount -t tmpfs -o mode=0777 tmpfs /usr/share/writable-mount
+          touch /usr/share/writable-mount/file
 
       - name: Open other ways into Docker
         run: |
@@ -147,6 +163,10 @@ jobs:
             must_fail test -r "$file"
             must_fail test -w "$file"
             must_fail rm -f "$file"
+          done
+          for dir in $WRITABLE_FOLDERS /usr/share/writable-mount /var/lib/gems/writable; do
+            must_fail touch "$dir/new-file" 2> "$RUNNER_TEMP/touch.log"
+            grep "Read-only file system" "$RUNNER_TEMP/touch.log"
           done
 
           cp /usr/bin/python3 "$RUNNER_TEMP/crash-after"
@@ -229,6 +249,9 @@ jobs:
           - moved diagnostics socket
           - diagnostics symlink
           - missing pipes
+          - writable /usr
+          - writable /opt
+          - writable /var/lib/gems
           - leftover sudo
           - unlisted sudo
         # sudo-rs on 26.04 has no setting that hides the rules.
@@ -303,6 +326,23 @@ jobs:
           - case: missing pipes
             expected: diagnostics files are not in /tmp
             sabotage: rm /tmp/clr-debug-pipe-*
+          # This mount command reports success but skips the folder named in the case.
+          - case: writable /usr
+            expected: /usr is still writable
+            sabotage: &skip-mount |
+              sudo mkdir -p "${CASE#writable }"
+              sudo mv /usr/bin/mount /usr/bin/real-mount
+              sudo tee /usr/bin/mount <<EOF
+              #!/usr/bin/bash
+              [[ "\${*: -1}" == "${CASE#writable }" ]] || exec /usr/bin/real-mount "\$@"
+              EOF
+              sudo chmod 0755 /usr/bin/mount
+          - case: writable /opt
+            expected: /opt is still writable
+            sabotage: *skip-mount
+          - case: writable /var/lib/gems
+            expected: /var/lib/gems is still writable
+            sabotage: *skip-mount
           - case: leftover sudo
             expected: sudo still works
             sabotage: echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee /etc/sudoers.d/second-grant
@@ -319,6 +359,8 @@ jobs:
           persist-credentials: false
 
       - name: Break one protection
+        env:
+          CASE: ${{ matrix.case }}
         run: ${{ matrix.sabotage }} # zizmor: ignore[template-injection] fixed text from the matrix above
 
       - name: The lockdown must fail for that reason
