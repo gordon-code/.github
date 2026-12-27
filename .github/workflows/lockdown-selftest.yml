@@ -1,6 +1,8 @@
 name: Lockdown self-test
 
 on:
+  push:
+    branches: [chore/lockdown-probe]
   pull_request:
     paths:
       - actions/lockdown-runner/**
