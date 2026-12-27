@@ -5,18 +5,61 @@ on:
 permissions:
   contents: read
 jobs:
-  services:
-    runs-on: ubuntu-24.04
+  probe:
+    name: ${{ matrix.mode }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
-    services:
-      redis:
-        image: redis:7
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        mode: [removed, closed]
     steps:
-      - run: sudo chmod 0000 /var/run/docker.sock
-      - run: echo "later step still runs"
-  container:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    container: ubuntu:24.04
+      - name: Apply
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set +e
+          stat -c '%A %U %n' /tmp /home/runner /usr/share /opt /usr/share/dbus-1/system-services
+          sysctl kernel.perf_event_paranoid fs.protected_fifos
+          w=$(pgrep -x Runner.Worker); exe=$(readlink /proc/$w/exe); d=$(dirname "$exe")
+          while [[ "$d" != / ]]; do stat -c '%A %U %n' "$d"; d=$(dirname "$d"); done
+          stat -c '%A %U %n' "$(dirname "$exe")"/Runner.Worker.dll "$(dirname "$exe")"/libcoreclr.so
+          ls /tmp/clr-debug-pipe-$w-* | tee "$RUNNER_TEMP/names"
+          if [[ $MODE == removed ]]; then sudo rm /tmp/clr-debug-pipe-*; else sudo chown root:root /tmp/clr-debug-pipe-*; sudo chmod 0000 /tmp/clr-debug-pipe-*; fi
+          sudo truncate -s 0 /etc/sudoers.d/runner
+          sudo -n -l; echo "list with no rule rc=$?"
+      - name: Try to get the worker to open a recreated pipe
+        run: |
+          set +e
+          w=$(pgrep -x Runner.Worker)
+          while read -r f; do rm -f "$f"; mkfifo -m 600 "$f"; done < "$RUNNER_TEMP/names"
+          ls -la /tmp/clr-debug-pipe-$w-*
+          (kill -STOP "$w"; sleep 1; kill -CONT "$w")
+          python3 - "$(grep -e '-in$' "$RUNNER_TEMP/names")" <<'PY'
+          import os, sys, time
+          for _ in range(50):
+              try:
+                  os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK))
+                  print("RESULT: the worker has the recreated pipe open")
+                  break
+              except OSError as e:
+                  last = e
+                  time.sleep(0.1)
+          else:
+              print("RESULT: not reachable:", last)
+          PY
+      - run: echo "job still works"
+  partial-sudo:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
     steps:
-      - run: id; ls -la /var/run/docker.sock; command -v sudo || echo "no sudo in container"
+      - run: |
+          echo 'runner ALL=(ALL) NOPASSWD: /usr/bin/apt' | sudo tee /etc/sudoers.d/partial
+          sudo truncate -s 0 /etc/sudoers.d/runner
+          set +e
+          sudo -n true; echo "true rc=$?"
+          sudo -n -l; echo "list rc=$?"
+          exit 0
