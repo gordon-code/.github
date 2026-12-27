@@ -203,7 +203,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     env:
-      ROOT_PROGRAMS: bash chmod chown env false mount sudo systemctl sysctl true truncate
+      ROOT_PROGRAMS: bash chmod chown env false mount sudo sysctl systemctl true truncate
+      # Programs that the script finds through its own PATH. Nothing checks this list, so keep it up to date.
       USER_PROGRAMS: awk grep id namei pgrep stat uname
     strategy:
       fail-fast: false
@@ -214,6 +215,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: ROOT_PROGRAMS has every bin and sbin program that the script names by full path
+        run: |
+          called="$(grep -oP '/s?bin/\K[\w-]+' actions/lockdown-runner/lockdown.sh | sort -u | xargs)"
+          echo "$called"
+          [[ "$called" == "$ROOT_PROGRAMS" ]]
+
+      # The stand-in for this name is the only program with it.
+      - name: Make a root program start another one by name
+        run: |
+          sudo mv /usr/sbin/sysctl /usr/sbin/real-sysctl
+          sudo tee /usr/sbin/sysctl <<'EOF'
+          #!/usr/bin/bash
+          started-by-sysctl
+          exec /usr/sbin/real-sysctl "$@"
+          EOF
+          sudo chmod 0755 /usr/sbin/sysctl
+
       # Each one only writes a marker file with its own name.
       - name: Put stand-in programs in /usr/local/bin
         run: |
@@ -222,7 +240,7 @@ jobs:
           #!/usr/bin/bash
           echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
           EOF
-          for name in $ROOT_PROGRAMS $USER_PROGRAMS; do
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
           done
 
@@ -230,7 +248,7 @@ jobs:
       - name: "Control: sudo and the job find the stand-ins first"
         shell: /usr/bin/bash -e {0}
         run: |
-          for name in $ROOT_PROGRAMS $USER_PROGRAMS; do
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             [[ "$(type -P "$name")" == "/usr/local/bin/$name" ]]
             /usr/bin/sudo "$name"
             /usr/bin/grep -Hx "Ran as user 0" "$RUNNER_TEMP/ran/$name"
@@ -238,6 +256,13 @@ jobs:
           /usr/bin/rm "$RUNNER_TEMP"/ran/*
 
       # Bash first runs the file in BASH_ENV, unless it was told to ignore the environment.
+      - name: "Control: bash runs the stand-in from its environment"
+        shell: /usr/bin/bash -e {0}
+        run: |
+          BASH_ENV="$RUNNER_TEMP/stand-in" /usr/bin/bash -c :
+          /usr/bin/grep -Hx "Ran as user $EUID" "$RUNNER_TEMP/ran/bash"
+          /usr/bin/rm "$RUNNER_TEMP/ran/bash"
+
       - name: Run the action
         uses: $/actions/lockdown-runner
         env:
@@ -296,6 +321,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-26.04]
         case:
           - missing root program
+          - root program that is not executable
           - writable root program
           - root program of another user
           - writable program folder
@@ -320,17 +346,20 @@ jobs:
             case: unlisted sudo
         include:
           - case: missing root program
-            expected: /usr/bin/truncate is missing
+            expected: /usr/bin/truncate is missing or not executable
             sabotage: sudo mv /usr/bin/truncate /usr/bin/moved-truncate
+          - case: root program that is not executable
+            expected: /usr/bin/mount is missing or not executable
+            sabotage: sudo chmod a-x /usr/bin/mount
           - case: writable root program
-            expected: "could be replaced through: truncate"
-            sabotage: sudo chmod o+w /usr/bin/truncate
+            expected: "could replace programs that run as root: /usr/bin/mount (mount)"
+            sabotage: sudo chmod o+w /usr/bin/mount
           - case: root program of another user
-            expected: "could be replaced through: truncate"
-            sabotage: sudo chown runner /usr/bin/truncate
+            expected: "could replace programs that run as root: /usr/bin/mount (mount)"
+            sabotage: sudo chown runner /usr/bin/mount
           - case: writable program folder
-            expected: "could be replaced through: sbin"
-            sabotage: sudo chmod o+w /usr/sbin
+            expected: "could replace programs that run as root: /usr/sbin/sysctl (sbin)"
+            sabotage: sudo chmod g+w /usr/sbin
           - case: no sudo at start
             expected: passwordless sudo is needed
             sabotage: sudo truncate -s 0 /etc/sudoers.d/runner

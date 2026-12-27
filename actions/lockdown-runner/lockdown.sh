@@ -1,6 +1,6 @@
-#!/usr/bin/bash -p
+#!/bin/bash -p
 # Every protection needs proof that it works. Anything else fails the job.
-# -p ignores shell functions and start-up files that earlier steps left in the environment.
+# -p ignores the start-up file that an earlier step may have set in BASH_ENV.
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -13,20 +13,22 @@ fail() {
 
 # sudo's own search list has /usr/local/bin, where every user can write, before /usr/bin.
 # So everything that runs as root has a full path and is listed here.
-# Give a new one a stand-in in the self-test too. The kernel runs /bin/false, for each crash.
+# The kernel runs /bin/false, for each crash.
 root_programs=(
   /bin/false /usr/bin/bash /usr/bin/chmod /usr/bin/chown /usr/bin/env /usr/bin/mount
   /usr/bin/sudo /usr/bin/systemctl /usr/bin/true /usr/bin/truncate /usr/sbin/sysctl
 )
 for program in "${root_programs[@]}"; do
-  [[ -f "$program" && -x "$program" ]] || fail "$program is missing"
+  [[ -f "$program" && -x "$program" ]] || fail "$program is missing or not executable"
 done
 # namei lists the mode and owner of every folder, link and file on the way to a program.
-# A link's own mode means nothing.
+# All must belong to root. The 6th and 9th letters of a mode are write access for the
+# group, which includes access given by an ACL, and for everyone. A link's own mode means nothing.
 changeable="$(namei -mo "${root_programs[@]}" | awk '
-  $1 != "f:" && ($2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/)) { print $4 }
+  $1 == "f:" { program = $2; next }
+  $2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/) { print program " (" $4 ")" }
 ')" || fail "could not check who can change the programs that run as root"
-[[ -z "$changeable" ]] || fail "programs that run as root could be replaced through: ${changeable//$'\n'/ }"
+[[ -z "$changeable" ]] || fail "another user could replace programs that run as root: ${changeable//$'\n'/, }"
 
 # env -i drops the variables that sudo passes on, and the new PATH keeps sudo's
 # search list away from anything these programs start.
