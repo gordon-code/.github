@@ -221,6 +221,17 @@ jobs:
           echo "$called"
           [[ "$called" == "$ROOT_PROGRAMS" ]]
 
+      # The stand-in for this name is the only program with it.
+      - name: Make a root program start another one by name
+        run: |
+          sudo mv /usr/sbin/sysctl /usr/sbin/real-sysctl
+          sudo tee /usr/sbin/sysctl <<'EOF'
+          #!/usr/bin/bash
+          started-by-sysctl
+          exec /usr/sbin/real-sysctl "$@"
+          EOF
+          sudo chmod 0755 /usr/sbin/sysctl
+
       # Each one only writes a marker file with its own name.
       - name: Put stand-in programs in /usr/local/bin
         run: |
@@ -229,7 +240,7 @@ jobs:
           #!/usr/bin/bash
           echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
           EOF
-          for name in $ROOT_PROGRAMS $USER_PROGRAMS; do
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
           done
 
@@ -237,7 +248,7 @@ jobs:
       - name: "Control: sudo and the job find the stand-ins first"
         shell: /usr/bin/bash -e {0}
         run: |
-          for name in $ROOT_PROGRAMS $USER_PROGRAMS; do
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             [[ "$(type -P "$name")" == "/usr/local/bin/$name" ]]
             /usr/bin/sudo "$name"
             /usr/bin/grep -Hx "Ran as user 0" "$RUNNER_TEMP/ran/$name"
@@ -341,13 +352,13 @@ jobs:
             expected: /usr/bin/mount is missing or not executable
             sabotage: sudo chmod a-x /usr/bin/mount
           - case: writable root program
-            expected: "could be replaced through: mount"
+            expected: "could replace programs that run as root: /usr/bin/mount (mount)"
             sabotage: sudo chmod o+w /usr/bin/mount
           - case: root program of another user
-            expected: "could be replaced through: mount"
+            expected: "could replace programs that run as root: /usr/bin/mount (mount)"
             sabotage: sudo chown runner /usr/bin/mount
           - case: writable program folder
-            expected: "could be replaced through: sbin"
+            expected: "could replace programs that run as root: /usr/sbin/sysctl (sbin)"
             sabotage: sudo chmod g+w /usr/sbin
           - case: no sudo at start
             expected: passwordless sudo is needed
