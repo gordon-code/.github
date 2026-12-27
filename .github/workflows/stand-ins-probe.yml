@@ -1,0 +1,103 @@
+name: Stand-in test without the protection
+
+on:
+  push:
+    branches: [chore/full-paths-probe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Every job except "unchanged" must fail in "The lockdown ran none of them".
+jobs:
+  old-action:
+    name: Old action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env: &names
+      ROOT_PROGRAMS: bash chmod chown env false mount sudo systemctl sysctl true truncate
+      USER_PROGRAMS: awk grep id namei pgrep stat uname
+    strategy: &both
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - &checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - &prepare
+        name: Put stand-in programs in /usr/local/bin
+        run: |
+          mkdir "$RUNNER_TEMP/ran"
+          tee "$RUNNER_TEMP/stand-in" <<EOF
+          #!/usr/bin/bash
+          echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
+          EOF
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS; do
+            install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
+          done
+      - name: Run the action
+        uses: $/actions/old
+      - &check
+        name: The lockdown ran none of them
+        if: success() || failure()
+        shell: /usr/bin/bash -e {0}
+        run: |
+          ran="$(/usr/bin/ls "$RUNNER_TEMP/ran")"
+          if [[ -n "$ran" ]]; then
+            /usr/bin/grep -r . "$RUNNER_TEMP/ran"
+            echo "::error::the lockdown ran stand-in programs: ${ran//$'\n'/ }"
+            exit 1
+          fi
+
+  old-shell:
+    name: New script, old shell line (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env: *names
+    strategy: *both
+    steps:
+      - *checkout
+      - *prepare
+      - name: Run the action
+        uses: $/actions/old-shell
+      - *check
+
+  script:
+    name: Script, ${{ matrix.change }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env: *names
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        change: [unchanged, names only, names and clean PATH, environment files]
+        include:
+          - change: unchanged
+            edit: ""
+          - change: names only
+            edit: 's|/usr/bin/sudo -n /usr/bin/env.*|/usr/bin/sudo -n "${1##*/}" "${@:2}"|'
+          - change: names and clean PATH
+            edit: 's|/usr/bin/sudo -n /usr/bin/env -i|sudo -n env -i|'
+          - change: environment files
+            edit: '1s| -p||'
+    steps:
+      - *checkout
+      - name: Change the script
+        env:
+          EDIT: ${{ matrix.edit }}
+        run: |
+          sed -i "$EDIT" actions/lockdown-runner/lockdown.sh
+          git diff
+      - *prepare
+      - name: Run the script
+        shell: /usr/bin/bash -p -e {0}
+        env:
+          BASH_ENV: ${{ runner.temp }}/stand-in
+        run: actions/lockdown-runner/lockdown.sh
+      - *check

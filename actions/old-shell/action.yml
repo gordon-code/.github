@@ -1,0 +1,8 @@
+name: New script, old shell
+description: Probe only. The current script, started with the shell line it had before
+runs:
+  using: composite
+  steps:
+    - name: Lock down runner
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/../lockdown-runner/lockdown.sh"'
