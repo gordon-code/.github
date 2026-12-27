@@ -47,12 +47,15 @@ It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` r
 
 For `/usr` and `/opt`, the self-test shows that the write access existed and is gone. For `/var/lib/gems`, where Ubuntu 24.04 leaves a few files writable, it shows that a writable folder added by the test is closed. It doesn't show whether that access could have been used to get root.
 
+Programs that the action runs as root are called by their full path. `sudo` otherwise looks in `/usr/local/bin`, where the images let every user write, before `/usr/bin`, so an earlier step's program with the same name would run instead. The job fails if one of these programs is missing, or if it or a folder on the way to it isn't owned by root or is writable by a group or everyone.
+
 It checks each change and fails the job unless it can tell that the change worked. A change to the runner image can therefore stop a job until the action is fixed or removed.
 
 ### What it does not protect
 
 - **Secrets that third-party code can reach directly.** That means secrets you pass to it, and secrets used in any step after it has run. It shares a user with every other step, so it can tamper with the commands and actions they use.
 - **Anything that ran before it.** Earlier code may already have read memory or changed the machine. Files and folders it already has open stay open, including the runner's debugger pipes and anything in the read-only folders. Files there also stay writable through links or mounts it made somewhere else. Root processes it started keep running.
+- **The lockdown itself, from code that ran before it.** Full paths only stop programs with the same name in another folder. Earlier code could use `sudo`, so it may have replaced the real programs, the libraries they load or the settings of `sudo`. It could also change the action's own files, or set variables such as `LD_PRELOAD` that affect the action's script itself, which doesn't run as root. System services have `/usr/local/bin` in their search list too, and can start programs from there as root, also during and after the lockdown. Docker and containerd can do so until they have stopped.
 - **Tokens on disk**, such as `docker login` or the credentials `actions/checkout` keeps by default.
 - **Environment variables of running steps.** Processes of the same user can still read them in `/proc`.
 - **Publishing identity.** A job with `id-token: write` lets any of its steps get an identity token. Build and publish in separate jobs instead.

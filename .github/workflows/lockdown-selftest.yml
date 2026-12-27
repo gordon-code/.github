@@ -198,6 +198,104 @@ jobs:
           key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           fail-on-cache-miss: true
 
+  stand-ins:
+    name: Ignores stand-in programs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env:
+      ROOT_PROGRAMS: bash chmod chown env false mount sudo sysctl systemctl true truncate
+      # The script finds these by name. It sets PATH once for all of them, so the list doesn't have to be complete.
+      USER_PROGRAMS: awk grep id namei pgrep stat uname
+    # Once the stand-ins are in place, steps would find them first too, so they need full paths.
+    defaults:
+      run:
+        shell: /usr/bin/bash -e {0}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ROOT_PROGRAMS has every bin and sbin program that the script names by full path
+        run: |
+          called="$(grep -oP '/s?bin/\K[\w-]+' actions/lockdown-runner/lockdown.sh | sort -u | xargs)"
+          echo "$called"
+          [[ "$called" == "$ROOT_PROGRAMS" ]]
+
+      # This sysctl runs a stand-in if it got sudo's search list or sudo's variables.
+      - name: Make sysctl report what it got from sudo
+        run: |
+          sudo mv /usr/sbin/sysctl /usr/sbin/real-sysctl
+          sudo tee /usr/sbin/sysctl <<'EOF'
+          #!/usr/bin/bash
+          started-by-sysctl
+          [[ ! -v SUDO_USER ]] || /usr/local/bin/started-by-sysctl
+          exec /usr/sbin/real-sysctl "$@"
+          EOF
+          sudo chmod 0755 /usr/sbin/sysctl
+
+      # Each one only writes a marker file with its own name. System services search /usr/local/bin
+      # too, so it does that only if Runner.Worker, which runs the job's steps, is one of its parents.
+      - name: Put stand-in programs in /usr/local/bin
+        run: |
+          mkdir "$RUNNER_TEMP/ran"
+          tee "$RUNNER_TEMP/stand-in" <<EOF
+          #!/usr/bin/bash
+          pid=\$PPID
+          while ((pid > 1)); do
+            if [[ "\$(</proc/\$pid/comm)" == Runner.Worker ]]; then
+              echo "Ran as user \$EUID, started by \$(</proc/\$PPID/comm)" > "$RUNNER_TEMP/ran/\${0##*/}"
+              break
+            fi
+            while read -r key value; do
+              [[ "\$key" != PPid: ]] || pid="\$value"
+            done < "/proc/\$pid/status" || break
+          done
+          EOF
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
+            install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
+          done
+
+      - name: "Control: sudo and the job find the stand-ins first"
+        run: |
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
+            [[ "$(type -P "$name")" == "/usr/local/bin/$name" ]]
+            /usr/bin/sudo "$name"
+            /usr/bin/grep -H "Ran as user 0," "$RUNNER_TEMP/ran/$name"
+          done
+          /usr/bin/rm "$RUNNER_TEMP"/ran/*
+
+      - name: "Control: a system service that runs a stand-in leaves no marker"
+        run: |
+          /usr/bin/sudo /usr/bin/systemd-run --wait /usr/local/bin/uname
+          [[ -z "$(/usr/bin/ls "$RUNNER_TEMP/ran")" ]]
+
+      # Bash first runs the file in BASH_ENV, unless it was told to ignore the environment.
+      - name: "Control: bash runs the stand-in from its environment"
+        run: |
+          BASH_ENV="$RUNNER_TEMP/stand-in" /usr/bin/bash -c :
+          /usr/bin/grep -H "Ran as user $EUID," "$RUNNER_TEMP/ran/bash"
+          /usr/bin/rm "$RUNNER_TEMP/ran/bash"
+
+      - name: Run the action
+        id: lockdown
+        uses: $/actions/lockdown-runner
+        env:
+          BASH_ENV: ${{ runner.temp }}/stand-in
+
+      - name: The lockdown ran none of them
+        if: success() || (failure() && steps.lockdown.outcome == 'failure')
+        run: |
+          ran="$(/usr/bin/ls "$RUNNER_TEMP/ran")"
+          if [[ -n "$ran" ]]; then
+            /usr/bin/grep -r . "$RUNNER_TEMP/ran"
+            echo "::error::the lockdown ran stand-in programs: ${ran//$'\n'/ }"
+            exit 1
+          fi
+
   action-fails:
     name: Action fails the step (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -239,6 +337,14 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
         case:
+          - missing root program
+          - root program that is not executable
+          - writable root program
+          - root program and link of another user
+          - broken permission check
+          - program folder with an ACL
+          - unlisted root program
+          - root program without as_root
           - no sudo at start
           - open memory
           - broken memory probe
@@ -259,6 +365,33 @@ jobs:
           - os: ubuntu-26.04
             case: unlisted sudo
         include:
+          - case: missing root program
+            expected: /usr/bin/truncate is missing or not executable
+            sabotage: sudo mv /usr/bin/truncate /usr/bin/moved-truncate
+          - case: root program that is not executable
+            expected: /usr/bin/mount is missing or not executable
+            sabotage: sudo chmod a-x /usr/bin/mount
+          - case: writable root program
+            expected: "not writable by a group or everyone: /usr/bin/mount (mount)"
+            sabotage: sudo chmod o+w /usr/bin/mount
+          - case: root program and link of another user
+            expected: "not writable by a group or everyone: /bin/false (bin), /usr/bin/mount (mount)"
+            sabotage: |
+              sudo chown --no-dereference runner /bin
+              sudo chown runner /usr/bin/mount
+          # This namei reports success but lists nothing.
+          - case: broken permission check
+            expected: could not check who can change the programs
+            sabotage: sudo ln -sf true /usr/bin/namei
+          - case: program folder with an ACL
+            expected: "not writable by a group or everyone: /usr/sbin/sysctl (sbin)"
+            sabotage: sudo setfacl -m u:runner:rwx /usr/sbin
+          - case: unlisted root program
+            expected: /usr/sbin/sysctl is not on the list
+            sabotage: sed -i 's| /usr/sbin/sysctl$||' actions/lockdown-runner/lockdown.sh
+          - case: root program without as_root
+            expected: use as_root instead of sudo
+            sabotage: sed -i 's|as_root /usr/sbin/sysctl|sudo sysctl|' actions/lockdown-runner/lockdown.sh
           - case: no sudo at start
             expected: passwordless sudo is needed
             sabotage: sudo truncate -s 0 /etc/sudoers.d/runner
@@ -415,7 +548,7 @@ jobs:
 
   report:
     name: Report result on main
-    needs: [latch, action, action-fails, missing-protection, queued-connection]
+    needs: [latch, action, stand-ins, action-fails, missing-protection, queued-connection]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
