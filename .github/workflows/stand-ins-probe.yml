@@ -43,7 +43,7 @@ jobs:
           mkdir "$RUNNER_TEMP/ran"
           tee "$RUNNER_TEMP/stand-in" <<EOF
           #!/usr/bin/bash
-          [[ "\$(</proc/self/cgroup)" != "$(</proc/self/cgroup)" ]] || echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
+          [[ "\$(</proc/self/cgroup)" != "$(</proc/self/cgroup)" ]] || echo "Ran as user \$EUID, started by \$(</proc/\$PPID/comm)" > "$RUNNER_TEMP/ran/\${0##*/}"
           EOF
           for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
