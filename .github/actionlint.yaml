@@ -6,5 +6,3 @@ paths:
   .github/workflows/*.yml:
     ignore:
       - '^specifying action "\$/[^"]+" in invalid format because ref is missing'
-      # Older ShellCheck versions, as on the runners, flag the quotes in `bash -c '...'`.
-      - 'SC2016:'

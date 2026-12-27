@@ -75,3 +75,5 @@ Delete the step or revert the commit that added it. Each GitHub-hosted job gets 
 Run `prek install` once, so that each commit runs the hooks in `prek.toml`. Every pull request runs them too.
 
 After changing a `uses:` line in a workflow, run `gh actions-lock` (from the `github/gh-actions-lock` extension) and commit `.github/workflows/actions.lock` with it.
+
+The self-test runs weekly and opens an issue when it fails on `main`. GitHub turns off scheduled workflows in a public repo after 60 days without activity. If that happens, turn it on again in the Actions tab.

@@ -15,7 +15,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A cancelled run on main would be reported as a failure.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # These jobs only try to open process memory. They never read or print it.
 jobs:
@@ -109,6 +110,7 @@ jobs:
               pass
           state.write_text("closed\n")
           EOF
+          # shellcheck disable=SC2016
           timeout 10 bash -c 'until grep -qsx open "$RUNNER_TEMP/connection"; do sleep 0.1; done'
 
       # sudo is gone after the lockdown, so a root process started now makes the later attempt.
@@ -135,8 +137,10 @@ jobs:
           must_fail docker version
           must_fail docker -H unix:///run/second-docker.sock version
           must_fail systemctl --no-ask-password start docker
+          # shellcheck disable=SC2016
           timeout 10 bash -c 'until grep -qx closed "$RUNNER_TEMP/connection"; do sleep 0.1; done'
           touch "$RUNNER_TEMP/try"
+          # shellcheck disable=SC2016
           timeout 10 bash -c 'until [[ -s "$RUNNER_TEMP/memory" ]]; do sleep 0.1; done'
           grep "/mem: Permission denied" "$RUNNER_TEMP/memory"
           for file in /tmp/dotnet-diagnostic-* /tmp/clr-debug-pipe-*; do
