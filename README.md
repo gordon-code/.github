@@ -10,6 +10,8 @@ Makes it harder for third-party code in a GitHub Actions job to steal secrets fr
 
 Put it after trusted tool setup. Use long-lived keys right after it, before any third-party code runs.
 
+Use the key in a `run:` step, as below. An action with a post step, such as `actions/create-github-app-token`, gets the key again at the end of the job, after third-party code has run.
+
 ```yaml
 steps:
   - uses: actions/checkout@<commit SHA> # version
@@ -36,9 +38,9 @@ It works on GitHub-hosted Ubuntu runners and is tested on `ubuntu-24.04` and `ub
 
 | Change | Effect for the rest of the job |
 |---|---|
-| Sets `kernel.yama.ptrace_scope` to 3 | No process, even root, can attach to another process or open its memory. Only a reboot undoes it. |
+| Sets `kernel.yama.ptrace_scope` to 3 | No process, even root, can attach to another process or open its memory in `/proc`. Only a reboot undoes it. |
 | Turns off core dumps | Crashing a process no longer leaves a readable copy of its memory. |
-| Removes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
+| Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
 | Closes the Docker and containerd sockets | Docker no longer works. It would otherwise give root. |
 | Empties `/etc/sudoers.d/runner` | `sudo` no longer works. |
 
@@ -52,7 +54,10 @@ It then checks each change and fails the job if one is missing. A change to the 
 - **Environment variables of running steps.** Processes of the same user can still read them in `/proc`.
 - **Publishing identity.** With `id-token: write`, every step in the job can request a token. Build and publish in separate jobs instead.
 - **Outgoing connections.** It doesn't limit them.
-- **A determined attacker looking for root.** Hosted images leave some system folders writable by everyone, and other tools can give root back. The Nix installer does so unless `trust-runner-user` is `false`.
+- **The runner's own program files.** The job's user can write to them, so code written for this can change the runner itself and reach its memory.
+- **Code that gets root back.** Hosted images leave folders such as `/usr/share` and `/opt` writable by everyone, and some tools give root back. The Nix installer does so unless `trust-runner-user` is `false`. Root can still reach memory, for example by turning core dumps on again.
+
+So it stops common attacks, such as scripts that search the runner's memory for secrets. It does not stop code written to get around it. For that, keep the secret in a separate job.
 
 ### What stops working
 

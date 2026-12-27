@@ -111,8 +111,11 @@ jobs:
           touch "$RUNNER_TEMP/try"
           timeout 10 bash -c 'until [[ -s "$RUNNER_TEMP/memory" ]]; do sleep 0.1; done'
           grep -x closed "$RUNNER_TEMP/memory"
-          must_fail compgen -G '/tmp/dotnet-diagnostic-*'
-          must_fail compgen -G '/tmp/clr-debug-pipe-*'
+          for file in /tmp/dotnet-diagnostic-* /tmp/clr-debug-pipe-*; do
+            must_fail test -r "$file"
+            must_fail test -w "$file"
+            must_fail rm -f "$file"
+          done
 
           sleep 60 &
           kill -ABRT $!
@@ -176,7 +179,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        case: [no sudo at start, open memory, core dumps, open Docker, open diagnostics, leftover sudo]
+        case: [no sudo at start, open memory, core dumps, open Docker, open diagnostics, missing pipes, leftover sudo]
         include:
           - case: no sudo at start
             expected: passwordless sudo is needed
@@ -212,9 +215,12 @@ jobs:
               signal.pause()
               EOF
               until [[ -S "$RUNNER_TEMP/dotnet-diagnostic-1-1-socket" ]]; do sleep 0.1; done
+          - case: missing pipes
+            expected: debugger pipes are not in /tmp
+            sabotage: rm /tmp/clr-debug-pipe-*
           - case: leftover sudo
             expected: sudo still works
-            sabotage: echo 'runner ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/second-grant
+            sabotage: echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee /etc/sudoers.d/second-grant
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

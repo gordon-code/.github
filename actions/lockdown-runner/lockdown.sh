@@ -19,7 +19,18 @@ sudo sysctl -qw 'kernel.core_pattern=|/bin/false' || fail "could not turn off co
 
 # The runner is a .NET program. Its diagnostics socket and debugger pipes let
 # any process of the same user read its memory, whatever ptrace_scope says.
-sudo rm -f /tmp/dotnet-diagnostic-* /tmp/clr-debug-pipe-* || fail "could not remove the .NET diagnostics files"
+# Root takes them over instead of deleting them: the runner reopens the pipes by
+# name, so a deleted one could be recreated. In /tmp only the owner can delete a file.
+[[ -k /tmp && "$(stat -c %u /tmp)" == 0 ]] || fail "/tmp does not protect files from other users"
+runner_pids="$(pgrep -x 'Runner\.(Listener|Worker)')" || fail "could not find the runner's processes"
+for pid in $runner_pids; do
+  for end in in out; do
+    compgen -G "/tmp/clr-debug-pipe-$pid-*-$end" >/dev/null || fail "the runner's debugger pipes are not in /tmp"
+  done
+done
+diagnostics=(/tmp/clr-debug-pipe-* /tmp/dotnet-diagnostic-*)
+sudo chown root:root "${diagnostics[@]}" || fail "could not take over the .NET diagnostics files"
+sudo chmod 0000 "${diagnostics[@]}" || fail "could not close the .NET diagnostics files"
 
 container_sockets=(/var/run/docker.sock /run/containerd/containerd.sock)
 for socket in "${container_sockets[@]}"; do
@@ -38,7 +49,8 @@ fi
 # Removing sudo comes after everything that needs it.
 sudo truncate -s 0 /etc/sudoers.d/runner || fail "could not remove sudo"
 
-if sudo -n true 2>/dev/null; then
+# Listing also succeeds when a rule for just one command is left.
+if sudo -n -l &>/dev/null; then
   fail "sudo still works"
 fi
 
@@ -49,13 +61,13 @@ if docker version &>/dev/null; then
   fail "Docker is still reachable"
 fi
 
-if compgen -G '/tmp/dotnet-diagnostic-*' || compgen -G '/tmp/clr-debug-pipe-*'; then
-  fail ".NET diagnostics files are still in /tmp"
-fi
+for file in "${diagnostics[@]}"; do
+  [[ "$(stat -c '%u %a' "$file")" == "0 0" ]] || fail "$file is still open"
+done
 # The kernel lists sockets by path, so this also finds ones outside /tmp.
 diagnostic_sockets="$(awk '/dotnet-diagnostic-/ {print $NF}' /proc/net/unix)"
 while read -r socket; do
-  [[ ! -e "$socket" ]] || fail "a .NET diagnostics socket is still open at $socket"
+  [[ ! -w "$socket" ]] || fail "a .NET diagnostics socket is still open at $socket"
 done <<<"$diagnostic_sockets"
 
 echo "Runner locked down: process memory, core dumps, .NET diagnostics, container sockets and sudo are closed."
