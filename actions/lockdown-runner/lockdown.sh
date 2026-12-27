@@ -24,9 +24,10 @@ done
 # namei lists the mode and owner of every folder, link and file on the way to a program.
 # The 6th and 9th letters of a mode are write access for the group and for everyone.
 # Access given by an ACL shows as group write. A link's own mode means nothing.
-changeable="$(namei -mo "${root_programs[@]}" | awk '
-  $1 == "f:" { program = $2; next }
+changeable="$(namei -mo "${root_programs[@]}" | awk -v programs="${#root_programs[@]}" '
+  $1 == "f:" { program = $2; listed++; next }
   $2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/) { print program " (" $4 ")" }
+  END { exit listed != programs }
 ')" || fail "could not check who can change the programs that run as root"
 [[ -z "$changeable" ]] || fail "programs that run as root must be owned by root and not writable by a group or everyone: ${changeable//$'\n'/, }"
 

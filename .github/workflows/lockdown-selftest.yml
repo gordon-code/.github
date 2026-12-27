@@ -206,6 +206,10 @@ jobs:
       ROOT_PROGRAMS: bash chmod chown env false mount sudo sysctl systemctl true truncate
       # The script finds these by name. It sets PATH once for all of them, so the list doesn't have to be complete.
       USER_PROGRAMS: awk grep id namei pgrep stat uname
+    # Once the stand-ins are in place, steps would find them first too, so they need full paths.
+    defaults:
+      run:
+        shell: /usr/bin/bash -e {0}
     strategy:
       fail-fast: false
       matrix:
@@ -240,45 +244,42 @@ jobs:
           mkdir "$RUNNER_TEMP/ran"
           tee "$RUNNER_TEMP/stand-in" <<EOF
           #!/usr/bin/bash
-          [[ "\$(</proc/self/cgroup)" != "$(</proc/self/cgroup)" ]] || echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
+          [[ "\$(</proc/self/cgroup)" != "$(</proc/self/cgroup)" ]] ||
+            echo "Ran as user \$EUID, started by \$(</proc/\$PPID/comm)" > "$RUNNER_TEMP/ran/\${0##*/}"
           EOF
           for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
           done
 
-      # From here on, steps need full paths, because they would find the stand-ins first too.
       - name: "Control: sudo and the job find the stand-ins first"
-        shell: /usr/bin/bash -e {0}
         run: |
           for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             [[ "$(type -P "$name")" == "/usr/local/bin/$name" ]]
             /usr/bin/sudo "$name"
-            /usr/bin/grep -Hx "Ran as user 0" "$RUNNER_TEMP/ran/$name"
+            /usr/bin/grep -H "Ran as user 0,""$RUNNER_TEMP/ran/$name"
           done
           /usr/bin/rm "$RUNNER_TEMP"/ran/*
 
       - name: "Control: a system service that runs a stand-in leaves no marker"
-        shell: /usr/bin/bash -e {0}
         run: |
           /usr/bin/sudo /usr/bin/systemd-run --wait /usr/local/bin/uname
           [[ -z "$(/usr/bin/ls "$RUNNER_TEMP/ran")" ]]
 
       # Bash first runs the file in BASH_ENV, unless it was told to ignore the environment.
       - name: "Control: bash runs the stand-in from its environment"
-        shell: /usr/bin/bash -e {0}
         run: |
           BASH_ENV="$RUNNER_TEMP/stand-in" /usr/bin/bash -c :
-          /usr/bin/grep -Hx "Ran as user $EUID" "$RUNNER_TEMP/ran/bash"
+          /usr/bin/grep -H "Ran as user $EUID,""$RUNNER_TEMP/ran/bash"
           /usr/bin/rm "$RUNNER_TEMP/ran/bash"
 
       - name: Run the action
+        id: lockdown
         uses: $/actions/lockdown-runner
         env:
           BASH_ENV: ${{ runner.temp }}/stand-in
 
       - name: The lockdown ran none of them
-        if: success() || failure()
-        shell: /usr/bin/bash -e {0}
+        if: success() || (failure() && steps.lockdown.outcome == 'failure')
         run: |
           ran="$(/usr/bin/ls "$RUNNER_TEMP/ran")"
           if [[ -n "$ran" ]]; then
@@ -369,9 +370,10 @@ jobs:
             sabotage: |
               sudo chown --no-dereference runner /bin
               sudo chown runner /usr/bin/mount
+          # This namei reports success but lists nothing.
           - case: broken permission check
             expected: could not check who can change the programs
-            sabotage: sudo ln -sf false /usr/bin/namei
+            sabotage: sudo ln -sf true /usr/bin/namei
           - case: program folder with an ACL
             expected: "not writable by a group or everyone: /usr/sbin/sysctl (sbin)"
             sabotage: sudo setfacl -m u:runner:rwx /usr/sbin
