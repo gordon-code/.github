@@ -338,8 +338,8 @@ jobs:
             expected: /usr/bin/truncate is missing or not executable
             sabotage: sudo mv /usr/bin/truncate /usr/bin/moved-truncate
           - case: root program that is not executable
-            expected: /usr/bin/truncate is missing or not executable
-            sabotage: sudo chmod a-x /usr/bin/truncate
+            expected: /usr/bin/mount is missing or not executable
+            sabotage: sudo chmod a-x /usr/bin/mount
           - case: writable root program
             expected: "could be replaced through: mount"
             sabotage: sudo chmod o+w /usr/bin/mount
