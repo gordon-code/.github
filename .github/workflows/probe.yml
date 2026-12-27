@@ -5,36 +5,18 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
-    runs-on: ${{ matrix.os }}
+  services:
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-26.04]
+    services:
+      redis:
+        image: redis:7
     steps:
-      - name: Where do dumps go
-        run: |
-          set +e
-          cat /etc/systemd/coredump.conf /etc/systemd/coredump.conf.d/* /usr/lib/systemd/coredump.conf 2>/dev/null | grep -vE '^#|^$'
-          ls -la /usr/lib/systemd/systemd-coredump /usr/bin/coredumpctl
-          systemctl is-enabled systemd-coredump.socket; systemctl is-active systemd-coredump.socket
-          sleep 60 & kill -ABRT $!
-          python3 -c 'import time; time.sleep(60)' & sleep 1; kill -ABRT $!
-          sleep 8
-          sudo ls -la /var/lib/systemd /var/lib/systemd/coredump /var/crash
-          ls -la /var/lib/systemd/coredump
-          sudo getfacl -p /var/lib/systemd/coredump/*
-          coredumpctl list --no-pager
-          sudo journalctl --no-pager -b -n 30 -t systemd-coredump | cut -c1-200 | grep -vE '#[0-9]+ '
-          sudo journalctl --no-pager -b -k -n 5
-          df -h /var/lib | tail -1; pwd; ls -la
-      - name: Read-only core_pattern
-        if: always()
-        run: |
-          set +e
-          echo core > "$RUNNER_TEMP/stand-in"
-          sudo mount --bind -o ro "$RUNNER_TEMP/stand-in" /proc/sys/kernel/core_pattern; echo "mount rc=$?"
-          sudo sysctl -w 'kernel.core_pattern=|/bin/false'; echo "sysctl rc=$?"
-          cat /proc/sys/kernel/core_pattern
-          exit 0
+      - run: sudo chmod 0000 /var/run/docker.sock
+      - run: echo "later step still runs"
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    container: ubuntu:24.04
+    steps:
+      - run: id; ls -la /var/run/docker.sock; command -v sudo || echo "no sudo in container"
