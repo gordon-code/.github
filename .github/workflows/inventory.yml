@@ -29,46 +29,34 @@ jobs:
           sudo --version
           findmnt --real -o TARGET,SOURCE,FSTYPE,OPTIONS
 
-      - name: Writable system folders and files
+      - name: Writable paths outside /usr and /opt, on every file system
         run: |
-          list="$RUNNER_TEMP/writable"
-          time find / -xdev \( -path /proc -o -path /sys -o -path /home -o -path /tmp \) -prune -o ! -type l -writable -printf '%y %m %u:%g %p\n' > "$list" 2>/dev/null || true
-          wc -l "$list"
-          echo "By top folders:"
-          awk '{print $1, $2, $3, $4}' "$list" | awk '{n=split($4,p,"/"); print $1, $2, $3, "/" p[2] "/" p[3] "/" p[4]}' | sort | uniq -c | sort -rn | head -n 70
+          find / -maxdepth 1 ! -type l -writable -printf '%y %m %u:%g %p\n'
+          ls -ld /usr/local/bin /usr/local/sbin /usr/share/dbus-1/system-services
+          find / \( -path /usr -o -path /opt -o -path /home -o -path /proc -o -path /sys -o -path /tmp \) -prune -o \
+            ! -type l -writable -printf '%y %m %u:%g %p\n' 2>/dev/null | grep -vE ' /(usr|opt|home|proc|sys|tmp)/' | cut -c1-160 || true
 
-      - name: Writable paths outside the large trees
-        run: grep -vE ' /(opt|usr/share|usr/local|imagegeneration)/' "$RUNNER_TEMP/writable" | head -n 80
-
-      - name: Folders on the way to the runner
+      - name: Mounts on or below the system folders
         run: |
-          for name in Runner.Listener Runner.Worker; do
-            pid="$(pgrep -x "$name")"
-            exe="$(sudo readlink "/proc/$pid/exe")"
-            echo "$name $pid $exe"
-            namei -l "$exe"
-          done
-          ls -la /home/runner /home/runner/actions-runner
+          findmnt -o TARGET,PROPAGATION /
+          grep -E ' /(usr|opt)' /proc/self/mountinfo || echo "None"
 
-      - name: Root processes, services and timers
+      - name: Processes with a file or folder open below /usr or /opt
         run: |
-          ps -U 0 -u 0 -o pid,ppid,user,args --ppid 2 -N | cut -c1-160
-          systemctl list-units --type=service,socket --state=running,listening --no-pager --plain
-          systemctl list-timers --all --no-pager --plain
+          sudo find /proc -maxdepth 3 \( -path '/proc/[0-9]*/fd/*' -o -path '/proc/[0-9]*/cwd' -o -path '/proc/[0-9]*/root' \) \
+            \( -lname '/usr/*' -o -lname '/opt/*' \) -printf '%u %M %p %l\n' 2>/dev/null | cut -c1-170 || true
 
-      - name: Listening sockets
-        run: |
-          sudo ss -xlnp | cut -c1-200
-          sudo ss -tulnp | cut -c1-200
-
-      - name: Open files of the runner user's processes
+      - name: Files the user's processes can write to
         run: |
           for pid in $(pgrep -u "$(id -u)"); do
-            echo "== $pid $(cat "/proc/$pid/comm")"
-            sudo ls -l "/proc/$pid/fd" | awk 'NR > 1 {print $9, $11, $12}'
-          done | head -n 150
+            sudo find "/proc/$pid/fd" -type l -perm -u=w -lname '/*' -printf "$(cat "/proc/$pid/comm") %f %l\n" 2>/dev/null || true
+          done
 
-      - name: Set-user-ID programs and the user's groups
+      - name: Root services that are writable or run programs the user can write to
         run: |
-          find / -xdev -perm /6000 -type f -printf '%m %u:%g %p\n' 2>/dev/null || true
-          find / -xdev \( -group docker -o -group adm -o -group systemd-journal \) -printf '%y %m %u:%g %p\n' 2>/dev/null | head -n 40 || true
+          pid_list="$(pgrep -u 0)"
+          for pid in $pid_list; do
+            exe="$(sudo readlink "/proc/$pid/exe" 2>/dev/null)" || continue
+            echo "$pid $exe $(stat -c '%u:%g %a' "$exe" 2>/dev/null) $(sudo cat "/proc/$pid/cgroup" 2>/dev/null)"
+          done
+          find /run -type s -writable -printf '%m %u:%g %p\n' 2>/dev/null || true
