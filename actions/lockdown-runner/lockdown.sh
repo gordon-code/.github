@@ -22,8 +22,8 @@ sudo sysctl -qw 'kernel.core_pattern=|/bin/false' || fail "could not turn off co
 # Root takes them over instead of deleting them: the runner reopens the pipes by
 # name, so a deleted one could be recreated. In /tmp only the owner can delete a file.
 [[ -k /tmp && "$(stat -c %u /tmp)" == 0 ]] || fail "/tmp does not protect files from other users"
-runner_pids="$(pgrep -x 'Runner\.(Listener|Worker)')" || fail "could not find the runner's processes"
-for pid in $runner_pids; do
+for name in Runner.Listener Runner.Worker; do
+  pid="$(pgrep -x "$name")" || fail "could not find $name"
   for end in in out; do
     compgen -G "/tmp/clr-debug-pipe-$pid-*-$end" >/dev/null || fail "the runner's debugger pipes are not in /tmp"
   done

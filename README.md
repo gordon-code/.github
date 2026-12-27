@@ -32,7 +32,7 @@ steps:
 
 Pin it to a full commit SHA. It has no inputs.
 
-It works on GitHub-hosted Ubuntu runners and is tested on `ubuntu-24.04` and `ubuntu-26.04`. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
+It is tested on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners and takes under a second. It does not support `ubuntu-slim`, which runs in a container. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
 
 ### What it does
 
@@ -48,11 +48,11 @@ It then checks each change and fails the job if one is missing. A change to the 
 
 ### What it does not protect
 
-- **Secrets you give to third-party code**, or to any step that runs after it. That code runs as the same user, so it can change `PATH`, git hooks or the files of later actions.
+- **Secrets that third-party code can reach directly.** That means secrets you pass to it, and secrets used in any step after it has run. It shares a user with every other step, so it can tamper with the commands and actions they use.
 - **Anything that ran before it.** Earlier code may already have read memory or changed the machine.
 - **Tokens on disk**, such as `docker login` or the credentials `actions/checkout` keeps by default.
 - **Environment variables of running steps.** Processes of the same user can still read them in `/proc`.
-- **Publishing identity.** With `id-token: write`, every step in the job can request a token. Build and publish in separate jobs instead.
+- **Publishing identity.** A job with `id-token: write` lets any of its steps get an identity token. Build and publish in separate jobs instead.
 - **Outgoing connections.** It doesn't limit them.
 - **The runner's own program files.** The job's user can write to them, so code written for this can change the runner itself and reach its memory.
 - **Code that gets root back.** Hosted images leave folders such as `/usr/share` and `/opt` writable by everyone, and some tools give root back. The Nix installer does so unless `trust-runner-user` is `false`. Root can still reach memory, for example by turning core dumps on again.
