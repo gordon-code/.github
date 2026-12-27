@@ -37,6 +37,10 @@ as_root() {
   [[ " ${root_programs[*]} " == *" $1 "* ]] || fail "$1 is not on the list of programs that run as root"
   /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin LC_ALL=C "$@"
 }
+# shellcheck disable=SC2329 # only a call that should use as_root gets here
+sudo() {
+  fail "use as_root instead of sudo"
+}
 
 /usr/bin/sudo -n /usr/bin/true || fail "passwordless sudo is needed to apply the lockdown"
 worker="$(pgrep -x Runner.Worker)" || fail "could not find Runner.Worker"
