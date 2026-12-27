@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every protection is applied first and then checked. Any miss fails the job.
+# Every protection needs proof that it works. Anything else fails the job.
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -10,64 +10,70 @@ fail() {
 
 [[ "$(uname -s)" == Linux ]] || fail "only Linux runners are supported"
 sudo -n true || fail "passwordless sudo is needed to apply the lockdown"
+worker="$(pgrep -x Runner.Worker)" || fail "could not find Runner.Worker"
+listener="$(pgrep -x Runner.Listener)" || fail "could not find Runner.Listener"
+
+# Opens the runner's memory as root and reads nothing. Prints the error, if any.
+open_runner_memory() {
+  sudo env LC_ALL=C bash -c ": < /proc/$worker/mem" 2>&1
+}
+open_runner_memory || fail "could not open the runner's memory before the lockdown, so the result can't be checked"
 
 # 3 blocks attaching to any process, even for root, and stays until reboot.
 sudo sysctl -qw kernel.yama.ptrace_scope=3 || fail "could not set ptrace_scope"
+[[ "$(</proc/sys/kernel/yama/ptrace_scope)" == 3 ]] || fail "ptrace_scope is not 3"
+if result="$(open_runner_memory)"; then
+  fail "process memory is still readable"
+fi
+[[ "$result" == *"Permission denied"* ]] || fail "could not tell whether process memory is closed"
 
 # Ubuntu saves crash dumps where the crashed process's user can read them.
 sudo sysctl -qw 'kernel.core_pattern=|/bin/false' || fail "could not turn off core dumps"
+[[ "$(</proc/sys/kernel/core_pattern)" == '|/bin/false' ]] || fail "core dumps are still on"
 
 # The runner is a .NET program. Its diagnostics socket and debugger pipes let
 # any process of the same user read its memory, whatever ptrace_scope says.
 # Root takes them over instead of deleting them: the runner reopens the pipes by
 # name, so a deleted one could be recreated. In /tmp only the owner can delete a file.
 [[ -k /tmp && "$(stat -c %u /tmp)" == 0 ]] || fail "/tmp does not protect files from other users"
-for name in Runner.Listener Runner.Worker; do
-  pid="$(pgrep -x "$name")" || fail "could not find $name"
-  for end in in out; do
-    compgen -G "/tmp/clr-debug-pipe-$pid-*-$end" >/dev/null || fail "the runner's debugger pipes are not in /tmp"
+for pid in "$listener" "$worker"; do
+  for file in "clr-debug-pipe-$pid-*-in" "clr-debug-pipe-$pid-*-out" "dotnet-diagnostic-$pid-*-socket"; do
+    compgen -G "/tmp/$file" >/dev/null || fail "the runner's .NET diagnostics files are not in /tmp"
   done
 done
 diagnostics=(/tmp/clr-debug-pipe-* /tmp/dotnet-diagnostic-*)
-sudo chown root:root "${diagnostics[@]}" || fail "could not take over the .NET diagnostics files"
+# chmod follows links, so root first takes ownership without following them.
+# After that nobody else can swap a file between the type check and chmod.
+sudo chown -h root:root "${diagnostics[@]}" || fail "could not take over the .NET diagnostics files"
+for file in "${diagnostics[@]}"; do
+  [[ ! -L "$file" && (-S "$file" || -p "$file") ]] || fail "$file is not a socket or pipe"
+done
 sudo chmod 0000 "${diagnostics[@]}" || fail "could not close the .NET diagnostics files"
-
-container_sockets=(/var/run/docker.sock /run/containerd/containerd.sock)
-for socket in "${container_sockets[@]}"; do
-  if sudo test -e "$socket"; then
-    sudo chmod 0000 "$socket" || fail "could not close $socket"
-  fi
-done
-
-[[ "$(</proc/sys/kernel/yama/ptrace_scope)" == 3 ]] || fail "ptrace_scope is not 3"
-[[ "$(</proc/sys/kernel/core_pattern)" == '|/bin/false' ]] || fail "core dumps are still on"
-# Root opening this shell's memory needs the same permission as reading the runner's.
-if sudo bash -c ": < /proc/$$/mem" 2>/dev/null; then
-  fail "process memory is still readable"
-fi
-
-# Removing sudo comes after everything that needs it.
-sudo truncate -s 0 /etc/sudoers.d/runner || fail "could not remove sudo"
-
-# Listing also succeeds when a rule for just one command is left.
-if sudo -n -l &>/dev/null; then
-  fail "sudo still works"
-fi
-
-for socket in "${container_sockets[@]}"; do
-  [[ ! -w "$socket" ]] || fail "$socket is still open"
-done
-if docker version &>/dev/null; then
-  fail "Docker is still reachable"
-fi
-
 for file in "${diagnostics[@]}"; do
   [[ "$(stat -c '%u %a' "$file")" == "0 0" ]] || fail "$file is still open"
 done
-# The kernel lists sockets by path, so this also finds ones outside /tmp.
-diagnostic_sockets="$(awk '/dotnet-diagnostic-/ {print $NF}' /proc/net/unix)"
-while read -r socket; do
-  [[ ! -w "$socket" ]] || fail "a .NET diagnostics socket is still open at $socket"
-done <<<"$diagnostic_sockets"
+# The kernel lists every socket with its path. State 03 is an open connection.
+sockets="$(grep -F dotnet-diagnostic- /proc/net/unix)" || fail "could not list the .NET diagnostics sockets"
+while read -r _ _ _ _ _ state _ path; do
+  [[ "$state" != 03 ]] || fail "a process is already connected to a .NET diagnostics socket"
+  [[ "$path" == /tmp/dotnet-diagnostic-* ]] || fail "a .NET diagnostics socket is outside /tmp"
+done <<<"$sockets"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container sockets and sudo are closed."
+# Stopping the daemons closes all their endpoints and connections, not just known paths.
+units=()
+for unit in docker.socket docker.service containerd.service podman.socket podman.service; do
+  [[ "$(systemctl show -P LoadState "$unit")" == not-found ]] || units+=("$unit")
+done
+if ((${#units[@]})); then
+  sudo systemctl stop "${units[@]}" || fail "could not stop the container services"
+fi
+# pgrep exits 1 only when it worked and found nothing.
+found=0
+pgrep -u 0 -x 'dockerd|containerd|podman|buildkitd|crio' >/dev/null || found=$?
+((found == 1)) || fail "a container daemon is still running"
+
+# Root lists the user's rules, because a failed listing by the user proves nothing.
+rules="$(sudo env LC_ALL=C bash -c 'truncate -s 0 /etc/sudoers.d/runner; sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
+[[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
+
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons and sudo are closed."
