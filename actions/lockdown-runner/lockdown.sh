@@ -13,7 +13,7 @@ fail() {
 
 # sudo's own search list has /usr/local/bin, where every user can write, before /usr/bin.
 # So everything that runs as root has a full path and is listed here.
-# Give a new one a stand-in in the self-test too. The kernel runs /bin/false, for each crash.
+# The kernel runs /bin/false, for each crash.
 root_programs=(
   /bin/false /usr/bin/bash /usr/bin/chmod /usr/bin/chown /usr/bin/env /usr/bin/mount
   /usr/bin/sudo /usr/bin/systemctl /usr/bin/true /usr/bin/truncate /usr/sbin/sysctl

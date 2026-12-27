@@ -203,7 +203,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     env:
-      ROOT_PROGRAMS: bash chmod chown env false mount sudo systemctl sysctl true truncate
+      ROOT_PROGRAMS: bash chmod chown env false mount sudo sysctl systemctl true truncate
       USER_PROGRAMS: awk grep id namei pgrep stat uname
     strategy:
       fail-fast: false
@@ -213,6 +213,12 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+
+      - name: ROOT_PROGRAMS has every program that the script calls by full path
+        run: |
+          called="$(grep -oP '/s?bin/\K\w+' actions/lockdown-runner/lockdown.sh | sort -u | xargs)"
+          echo "$called"
+          [[ "$called" == "$ROOT_PROGRAMS" ]]
 
       # Each one only writes a marker file with its own name.
       - name: Put stand-in programs in /usr/local/bin
