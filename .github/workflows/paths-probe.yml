@@ -1,0 +1,68 @@
+name: Root program paths
+
+on:
+  push:
+    branches: [chore/full-paths-probe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Reads state only.
+jobs:
+  read:
+    name: Read (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - name: Search lists
+        run: |
+          echo "job: $PATH"
+          echo "sudo: $(sudo /usr/bin/printenv PATH)"
+          sudo /usr/bin/env
+          sudo grep -rhE '^[^#]' /etc/sudoers /etc/sudoers.d
+          IFS=: read -ra dirs <<<"$(sudo /usr/bin/printenv PATH)"
+          for dir in "${dirs[@]}"; do
+            stat -L -c '%A %U:%G %n' "$dir" || true
+            if [[ -w "$dir" ]]; then echo "WRITABLE $dir"; fi
+          done
+
+      - name: Where the programs are
+        run: |
+          for name in sudo env true bash sh sysctl chown chmod systemctl mount truncate namei awk grep stat pgrep id uname readlink; do
+            type -a "$name" || true
+          done
+          namei -mo /usr/bin/{sudo,env,true,bash,chown,chmod,systemctl,mount,truncate} /usr/sbin/sysctl || true
+
+      - name: Libraries they load
+        run: |
+          cat /etc/ld.so.conf /etc/ld.so.conf.d/*
+          ls -ld /etc/ld.so.cache /usr/local/lib /usr/local/lib/* || true
+          sudo ls -l /etc/ld.so.preload || true
+          for name in /usr/bin/{sudo,env,true,bash,chown,chmod,systemctl,mount,truncate} /usr/sbin/sysctl; do
+            ldd "$name" || true
+          done | grep -o '/[^ ]*' | sort -u > "$RUNNER_TEMP/libraries"
+          cat "$RUNNER_TEMP/libraries"
+          xargs namei -mo < "$RUNNER_TEMP/libraries" | awk '$1 != "f:" && ($2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/))'
+
+      - name: Container services
+        run: |
+          for unit in docker.socket docker.service containerd.service podman.socket podman.service; do
+            systemctl show "$unit" -p Id,LoadState,ActiveState,ExecStop,ExecStopPost,Environment,FragmentPath,DropInPaths
+          done
+          for name in dockerd containerd; do
+            pid="$(pgrep -x "$name")" || continue
+            sudo grep -z '^PATH=' "/proc/$pid/environ" | tr '\0' '\n'
+          done
+          systemctl show-environment
+
+      - name: Bash by full path
+        shell: /usr/bin/bash -p -e {0}
+        run: echo "$0 $- $BASH"
