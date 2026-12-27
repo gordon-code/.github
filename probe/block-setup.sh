@@ -9,6 +9,8 @@ PROBE=block
 start=$(ms)
 upstream="$(resolvectl dns | grep -v Global | grep -oE '([0-9]+\.){3}[0-9]+' | head -1)"
 r upstream "$upstream"
+dhcp="$(sudo grep -hoP "SERVER_ADDRESS=\K.*" /run/systemd/netif/leases/* | head -1)"
+r dhcp_server "$dhcp"
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin probe-filter
 uid="$(id -u probe-filter)"
 sudo install -d -m 0755 /run/builds-probe
@@ -77,7 +79,7 @@ fi
 
 wrong=""
 [[ "${ORDER:-right}" == right ]] || wrong="ct state established counter accept"
-sed -e "s/FILTER_UID/$uid/; s/UPSTREAM/$upstream/; s/WRONG_ORDER/$wrong/" block.nft | sudo nft -f -
+sed -e "s/FILTER_UID/$uid/; s/UPSTREAM/$upstream/; s/DHCP_SERVER/$dhcp/; s/WRONG_ORDER/$wrong/" block.nft | sudo nft -f -
 r setup_ms "$(($(ms) - start))"
 sudo systemd-run -q --unit=probe-observer -p Restart=on-failure /usr/bin/python3 -I /run/builds-probe/observer.py lockdown_probe
 

@@ -13,7 +13,7 @@ table inet lockdown_probe {
     WRONG_ORDER
     meta l4proto { tcp, udp } th dport 53 jump dns
     ip daddr 168.63.129.16 tcp dport { 80, 32526 } meta skuid 0 counter accept comment "cloud agent"
-    ip daddr UPSTREAM udp dport 67 meta skuid "systemd-network" counter accept comment "address renewal"
+    ip daddr DHCP_SERVER udp dport 67 meta skuid "systemd-network" counter accept comment "address renewal"
     ip daddr { 168.63.129.16, 169.254.169.254 } counter add @refused { meta skuid . ip daddr . meta l4proto . th dport } reject with icmpx type admin-prohibited comment "cloud addresses refused"
     meta l4proto tcp ct state established counter accept
     ip daddr . tcp dport @allowed counter accept
