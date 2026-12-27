@@ -1,0 +1,52 @@
+name: Runner probe
+on:
+  push:
+    branches: [chore/runner-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - name: Facts
+        run: |
+          set +e
+          uname -r; id; sudo --version | head -1
+          echo "--- sudoers"; sudo ls -la /etc/sudoers.d /etc/sudoers; sudo grep -rnE '^[^#]*ALL' /etc/sudoers /etc/sudoers.d; sudo -n -l
+          echo "--- sysctl"; sysctl kernel.yama.ptrace_scope kernel.core_pattern fs.suid_dumpable kernel.apparmor_restrict_unprivileged_userns; cat /sys/kernel/security/lsm; echo
+          echo "core soft $(ulimit -Sc) hard $(ulimit -Hc)"
+          echo "--- processes"; ps -eo pid,ppid,user,comm | grep -iE 'runner|agent|docker|containerd|podman|snapd|lxd'
+          w=$(pgrep -x Runner.Worker); echo "worker=$w"; grep -E 'core' "/proc/$w/limits"
+          echo "--- dotnet"; find /tmp -maxdepth 2 \( -name '*dotnet*' -o -name 'clr*' \) -ls
+          echo "--- writable sockets"; find /run /var/run/ /tmp /var/lib -type s -writable 2>/dev/null
+          echo "--- all sockets in run"; sudo find /run -type s -printf '%m %u:%g %p\n'
+          echo "--- polkit"; systemd-run --no-ask-password --wait true 2>&1 | tail -2; pkexec --version; sudo ls /etc/polkit-1/rules.d /usr/share/polkit-1/rules.d
+          echo "--- docker"; docker version --format '{{.Server.Version}}'; systemctl is-active docker docker.socket containerd; ls -la /var/run/docker.sock /run/containerd
+      - name: Memory, before
+        run: |
+          set +e
+          w=$(pgrep -x Runner.Worker)
+          for u in root runner; do
+            if sudo -u "$u" sh -c ": 3< /proc/$w/mem"; then echo "$u can open"; else echo "$u cannot open"; fi
+          done
+      - name: Lock and retry
+        run: |
+          set +e
+          w=$(pgrep -x Runner.Worker)
+          sudo sysctl -w kernel.yama.ptrace_scope=3
+          for u in root runner; do
+            if sudo -u "$u" sh -c ": 3< /proc/$w/mem"; then echo "$u can open"; else echo "$u cannot open"; fi
+          done
+          sudo sysctl -w kernel.yama.ptrace_scope=1; echo "rc=$?"
+          sudo chmod 0000 /var/run/docker.sock /run/containerd/containerd.sock; echo "chmod rc=$?"
+          docker version 2>&1 | tail -3
+          sudo truncate -s 0 /etc/sudoers.d/runner; echo "truncate rc=$?"
+          sudo -n true; echo "sudo rc=$?"; sudo -n -l 2>&1 | tail -3
+          systemctl --no-ask-password restart docker 2>&1 | tail -2
+          systemd-run --no-ask-password true 2>&1 | tail -2
+          find /run /tmp -type s -writable 2>/dev/null
