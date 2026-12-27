@@ -47,7 +47,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - env:
           PREK: ${{ steps.prek.outcome }}
-        run: '[[ "$PREK" == failure ]]'
+        run: |
+          [[ "$PREK" == failure ]]
+          prek run --all-files actionlint
+          prek run --all-files zizmor
+          prek run --all-files actions-lock
+          ! prek run --all-files shellcheck
 
   passing:
     name: passing
@@ -125,7 +130,9 @@ jobs:
           # A job that times out counts as cancelled.
           FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
         run: |
-          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          # No --app or --search here: those use GitHub's search, which can miss a recent issue.
+          issue="$(gh issue list --limit 200 --json number,title,author \
+            --jq 'map(select(.title == env.TITLE and .author.login == "app/github-actions"))[0].number // empty')"
           if [[ "$FAILED" == false ]]; then
             [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
           elif [[ -n "$issue" ]]; then
@@ -152,7 +159,9 @@ jobs:
           # A job that times out counts as cancelled.
           FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
         run: |
-          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          # No --app or --search here: those use GitHub's search, which can miss a recent issue.
+          issue="$(gh issue list --limit 200 --json number,title,author \
+            --jq 'map(select(.title == env.TITLE and .author.login == "app/github-actions"))[0].number // empty')"
           if [[ "$FAILED" == false ]]; then
             [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
           elif [[ -n "$issue" ]]; then
@@ -179,7 +188,9 @@ jobs:
           # A job that times out counts as cancelled.
           FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
         run: |
-          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          # No --app or --search here: those use GitHub's search, which can miss a recent issue.
+          issue="$(gh issue list --limit 200 --json number,title,author \
+            --jq 'map(select(.title == env.TITLE and .author.login == "app/github-actions"))[0].number // empty')"
           if [[ "$FAILED" == false ]]; then
             [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
           elif [[ -n "$issue" ]]; then
@@ -206,7 +217,9 @@ jobs:
           # A job that times out counts as cancelled.
           FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
         run: |
-          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          # No --app or --search here: those use GitHub's search, which can miss a recent issue.
+          issue="$(gh issue list --limit 200 --json number,title,author \
+            --jq 'map(select(.title == env.TITLE and .author.login == "app/github-actions"))[0].number // empty')"
           if [[ "$FAILED" == false ]]; then
             [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
           elif [[ -n "$issue" ]]; then
