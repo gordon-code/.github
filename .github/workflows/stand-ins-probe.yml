@@ -43,7 +43,7 @@ jobs:
           mkdir "$RUNNER_TEMP/ran"
           tee "$RUNNER_TEMP/stand-in" <<EOF
           #!/usr/bin/bash
-          echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
+          [[ "\$(</proc/self/cgroup)" != "$(</proc/self/cgroup)" ]] || echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
           EOF
           for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
@@ -84,7 +84,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        change: [unchanged, names only, names and clean PATH, environment files, no clean environment, no PATH, sudo variables kept]
+        change: [unchanged, unchanged 2, unchanged 3, unchanged 4, unchanged 5, unchanged 6, names only, names and clean PATH, environment files, no clean environment, no PATH, sudo variables kept]
         include:
           - change: sudo variables kept
             edit: 's|/usr/bin/env -i PATH|/usr/bin/env PATH|'
