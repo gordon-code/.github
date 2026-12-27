@@ -1,0 +1,224 @@
+name: Lockdown self-test
+
+on:
+  pull_request:
+    paths:
+      - actions/lockdown-runner/**
+      - .github/workflows/lockdown-selftest.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# These jobs only try to open process memory. They never read or print it.
+jobs:
+  latch:
+    name: Memory latch (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - name: "Control: root can open the runner's memory"
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo bash -c ": < /proc/$worker/mem"
+          echo "Opened the memory of Runner.Worker, as expected before the lockdown."
+
+      - name: Set ptrace_scope to 3 and keep sudo
+        run: sudo sysctl -w kernel.yama.ptrace_scope=3
+
+      - name: Root can no longer open it or undo the setting
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo -n true
+          if sudo bash -c ": < /proc/$worker/mem"; then
+            echo "::error::root can still open the runner's memory"
+            exit 1
+          fi
+          if sudo sysctl -w kernel.yama.ptrace_scope=1; then
+            echo "::error::root could undo ptrace_scope"
+            exit 1
+          fi
+          [[ "$(</proc/sys/kernel/yama/ptrace_scope)" == 3 ]]
+
+  action:
+    name: Action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: "Control: everything is open before the lockdown"
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo bash -c ": < /proc/$worker/mem"
+          docker version --format 'Docker server {{.Server.Version}}'
+          python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket <<'EOF'
+          import socket, sys
+          socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+          print("Connected to the runner's .NET diagnostics socket")
+          EOF
+          compgen -G "/tmp/clr-debug-pipe-$worker-*"
+
+          sleep 60 &
+          kill -ABRT $!
+          for _ in {1..20}; do
+            dump="$(find /var/lib/systemd/coredump -name 'core.sleep.*' -readable)"
+            [[ -z "$dump" ]] || break
+            sleep 0.5
+          done
+          [[ -n "$dump" ]]
+          echo "A crashed process left a dump this user can read"
+          sudo rm /var/lib/systemd/coredump/core.sleep.*
+
+      - name: Run the action
+        uses: ./actions/lockdown-runner
+
+      - name: Everything is closed after it
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          must_fail() {
+            if "$@"; then
+              echo "::error::this should have failed: $*"
+              exit 1
+            fi
+          }
+          must_fail sudo -n true
+          must_fail docker version
+          must_fail bash -c ": < /proc/$worker/mem"
+          must_fail compgen -G '/tmp/dotnet-diagnostic-*'
+          must_fail compgen -G '/tmp/clr-debug-pipe-*'
+
+          sleep 60 &
+          kill -ABRT $!
+          sleep 5
+          must_fail grep . <(find /var/lib/systemd/coredump -name 'core.sleep.*')
+
+      - name: uv still works
+        run: uv run --no-project --with packaging==25.0 python -c 'import packaging'
+
+      - name: npm still works
+        run: npm install --prefix "$RUNNER_TEMP/npm" --ignore-scripts --no-audit --no-fund semver@7.7.2
+
+      - name: Write a file to cache
+        run: mkdir cached && touch cached/file
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cached
+          key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Delete it
+        run: rm -r cached
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cached
+          key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+  action-fails:
+    name: Action fails the step (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Grant sudo a second way
+        run: echo 'runner ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/second-grant
+
+      - name: Run the action
+        id: lockdown
+        continue-on-error: true
+        uses: ./actions/lockdown-runner
+
+      - name: The action must have failed
+        env:
+          OUTCOME: ${{ steps.lockdown.outcome }}
+        run: '[[ "$OUTCOME" == failure ]]'
+
+  missing-protection:
+    name: Catches ${{ matrix.case }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        case: [no sudo at start, open memory, core dumps, open Docker, open diagnostics, leftover sudo]
+        include:
+          - case: no sudo at start
+            expected: passwordless sudo is needed
+            sabotage: sudo truncate -s 0 /etc/sudoers.d/runner
+          # The write lands in a stand-in file, so the setting reads 3 but nothing is blocked.
+          - case: open memory
+            expected: process memory is still readable
+            sabotage: |
+              echo 1 > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind "$RUNNER_TEMP/stand-in" /proc/sys/kernel/yama/ptrace_scope
+          - case: core dumps
+            expected: could not turn off core dumps
+            sabotage: |
+              echo core > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind -o ro "$RUNNER_TEMP/stand-in" /proc/sys/kernel/core_pattern
+          - case: open Docker
+            expected: Docker is still reachable
+            sabotage: |
+              sudo systemd-run --socket-property=ListenStream=/run/second-docker.sock \
+                --socket-property=SocketMode=0666 \
+                /usr/lib/systemd/systemd-socket-proxyd /run/docker.sock
+              echo "DOCKER_HOST=unix:///run/second-docker.sock" >> "$GITHUB_ENV"
+              DOCKER_HOST=unix:///run/second-docker.sock docker version --format '{{.Server.Version}}'
+          - case: open diagnostics
+            expected: a .NET diagnostics socket is still open
+            sabotage: |
+              python3 - "$RUNNER_TEMP/dotnet-diagnostic-1-1-socket" <<'EOF' &
+              import signal, socket, sys
+              listener = socket.socket(socket.AF_UNIX)
+              listener.bind(sys.argv[1])
+              listener.listen()
+              signal.pause()
+              EOF
+              until [[ -S "$RUNNER_TEMP/dotnet-diagnostic-1-1-socket" ]]; do sleep 0.1; done
+          - case: leftover sudo
+            expected: sudo still works
+            sabotage: echo 'runner ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/second-grant
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Break one protection
+        run: ${{ matrix.sabotage }}
+
+      - name: The lockdown must fail for that reason
+        env:
+          EXPECTED: ${{ matrix.expected }}
+        run: |
+          if output="$(actions/lockdown-runner/lockdown.sh 2>&1)"; then
+            echo "::error::the lockdown passed with a protection missing"
+            exit 1
+          fi
+          grep -F "$EXPECTED" <<<"${output//::error/error}"
