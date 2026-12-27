@@ -32,7 +32,7 @@ steps:
 
 Pin it to a full commit SHA. It has no inputs.
 
-It is tested on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners and takes under a second when no containers are running. It does not support `ubuntu-slim`, which runs in a container. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
+It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners and takes under a second when no containers are running. It does not support `ubuntu-slim`, which runs in a container. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
 
 ### What it does
 
@@ -69,3 +69,11 @@ Don't use it in a job with `services:` or `container:`. It stops the service con
 ### Remove it
 
 Delete the step or revert the commit that added it. Each GitHub-hosted job gets a new machine, so nothing carries over.
+
+## Working on this repo
+
+Run `prek install` once, so that each commit runs the hooks in `prek.toml`. Every pull request runs them too.
+
+After changing a `uses:` line in a workflow, run `gh actions-lock` (from the `github/gh-actions-lock` extension) and commit `.github/workflows/actions.lock` with it.
+
+The self-test runs weekly and opens an issue when it fails on `main`. GitHub turns off scheduled workflows in a public repo after 60 days without activity. If that happens, turn it on again in the Actions tab.
