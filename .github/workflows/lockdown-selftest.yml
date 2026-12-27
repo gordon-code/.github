@@ -238,14 +238,22 @@ jobs:
           sudo chmod 0755 /usr/sbin/sysctl
 
       # Each one only writes a marker file with its own name. System services search /usr/local/bin
-      # too, so it does that only when it runs in the job's control group.
+      # too, so it does that only if Runner.Worker, which runs the job's steps, is one of its parents.
       - name: Put stand-in programs in /usr/local/bin
         run: |
           mkdir "$RUNNER_TEMP/ran"
           tee "$RUNNER_TEMP/stand-in" <<EOF
           #!/usr/bin/bash
-          [[ "\$(</proc/self/cgroup)" != "$(</proc/self/cgroup)" ]] ||
-            echo "Ran as user \$EUID, started by \$(</proc/\$PPID/comm)" > "$RUNNER_TEMP/ran/\${0##*/}"
+          pid=\$PPID
+          while ((pid > 1)); do
+            if [[ "\$(</proc/\$pid/comm)" == Runner.Worker ]]; then
+              echo "Ran as user \$EUID, started by \$(</proc/\$PPID/comm)" > "$RUNNER_TEMP/ran/\${0##*/}"
+              break
+            fi
+            while read -r key value; do
+              [[ "\$key" != PPid: ]] || pid="\$value"
+            done < "/proc/\$pid/status" || break
+          done
           EOF
           for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
