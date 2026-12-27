@@ -32,38 +32,39 @@ steps:
 
 Pin it to a full commit SHA. It has no inputs.
 
-It is tested on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners and takes under a second. It does not support `ubuntu-slim`, which runs in a container. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
+It is tested on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners and takes under a second when no containers are running. It does not support `ubuntu-slim`, which runs in a container. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
 
 ### What it does
 
 | Change | Effect for the rest of the job |
 |---|---|
-| Sets `kernel.yama.ptrace_scope` to 3 | No process, even root, can attach to another process or open its memory in `/proc`. Only a reboot undoes it. |
+| Sets `kernel.yama.ptrace_scope` to 3 | No process, even root, can open another process's memory in `/proc`. Root can't undo it without a reboot. |
 | Turns off core dumps | Crashing a process no longer leaves a readable copy of its memory. |
 | Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
-| Closes the Docker and containerd sockets | Docker no longer works. It would otherwise give root. |
+| Stops Docker, containerd and Podman's root service | Docker no longer works, through any address or any connection already open. It would otherwise give root. |
 | Empties `/etc/sudoers.d/runner` | `sudo` no longer works. |
 
-It then checks each change and fails the job if one is missing. A change to the runner image can therefore stop a job until the action is fixed or removed.
+It checks each change and fails the job unless it can tell that the change worked. A change to the runner image can therefore stop a job until the action is fixed or removed.
 
 ### What it does not protect
 
 - **Secrets that third-party code can reach directly.** That means secrets you pass to it, and secrets used in any step after it has run. It shares a user with every other step, so it can tamper with the commands and actions they use.
-- **Anything that ran before it.** Earlier code may already have read memory or changed the machine.
+- **Anything that ran before it.** Earlier code may already have read memory or changed the machine. Files it already has open stay open, including the runner's debugger pipes. Root processes it started keep running.
 - **Tokens on disk**, such as `docker login` or the credentials `actions/checkout` keeps by default.
 - **Environment variables of running steps.** Processes of the same user can still read them in `/proc`.
 - **Publishing identity.** A job with `id-token: write` lets any of its steps get an identity token. Build and publish in separate jobs instead.
 - **Outgoing connections.** It doesn't limit them.
+- **Other root services.** The action stops only the container services above. It fails if a root process named `dockerd`, `containerd`, `podman`, `buildkitd` or `crio` is still running, but it can't recognize other programs that give root access. It doesn't change the user's groups either.
 - **The runner's own program files.** The job's user can write to them, so code written for this can change the runner itself and reach its memory.
 - **Code that gets root back.** Hosted images leave folders such as `/usr/share` and `/opt` writable by everyone, and some tools give root back. The Nix installer does so unless `trust-runner-user` is `false`. Root can still reach memory, for example by turning core dumps on again.
 
-So it stops common attacks, such as scripts that search the runner's memory for secrets. It does not stop code written to get around it. For that, keep the secret in a separate job.
+So it blocks scripts that look for secrets by opening the runner's memory in `/proc`. It does not stop code written to get around it. For that, keep the secret in a separate job.
 
 ### What stops working
 
 Steps after it can't use `sudo`, Docker, `gdb`, `strace` or core dumps. Do that work before it, or in another job.
 
-Jobs with `services:` still pass, but the runner logs warnings because it can't remove the containers at the end. The action does not support jobs with `container:`.
+Don't use it in a job with `services:` or `container:`. It stops the service containers, and it can't run inside a job container.
 
 ### Remove it
 

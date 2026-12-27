@@ -76,16 +76,36 @@ jobs:
           EOF
           compgen -G "/tmp/clr-debug-pipe-$worker-*"
 
-          sleep 60 &
-          kill -ABRT $!
+          cp /usr/bin/python3 "$RUNNER_TEMP/crash-before"
+          "$RUNNER_TEMP/crash-before" -c 'import os; os.abort()' || true
           for _ in {1..20}; do
-            dump="$(find /var/lib/systemd/coredump -name 'core.*' -readable)"
+            dump="$(find /var/lib/systemd/coredump -name '*crash-before*' -readable)"
             [[ -z "$dump" ]] || break
             sleep 0.5
           done
           [[ -n "$dump" ]]
           echo "A crashed process left a dump this user can read"
-          sudo rm /var/lib/systemd/coredump/core.*
+
+      - name: Open other ways into Docker
+        run: |
+          sudo systemd-run --socket-property=ListenStream=/run/second-docker.sock \
+            --socket-property=SocketMode=0666 \
+            /usr/lib/systemd/systemd-socket-proxyd /run/docker.sock
+          docker -H unix:///run/second-docker.sock version --format '{{.Server.Version}}'
+
+          python3 - "$RUNNER_TEMP/connection" &> "$RUNNER_TEMP/connection.log" <<'EOF' &
+          import pathlib, socket, sys
+          state = pathlib.Path(sys.argv[1])
+          docker = socket.socket(socket.AF_UNIX)
+          docker.connect("/run/docker.sock")
+          docker.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+          assert b"200 OK" in docker.recv(4096)
+          state.write_text("open\n")
+          while docker.recv(4096):
+              pass
+          state.write_text("closed\n")
+          EOF
+          timeout 10 bash -c 'until grep -qsx open "$RUNNER_TEMP/connection"; do sleep 0.1; done'
 
       # sudo is gone after the lockdown, so a root process started now makes the later attempt.
       - name: Leave a root process that tries the runner's memory later
@@ -93,7 +113,8 @@ jobs:
           worker="$(pgrep -x Runner.Worker)"
           sudo systemd-run bash -c "
             until [[ -e '$RUNNER_TEMP/try' ]]; do sleep 0.1; done
-            if : < /proc/$worker/mem; then echo open; else echo closed; fi > '$RUNNER_TEMP/memory'"
+            export LC_ALL=C
+            { : < /proc/$worker/mem && echo open; } > '$RUNNER_TEMP/memory' 2>&1"
 
       - name: Run the action
         uses: ./actions/lockdown-runner
@@ -108,19 +129,23 @@ jobs:
           }
           must_fail sudo -n true
           must_fail docker version
+          must_fail docker -H unix:///run/second-docker.sock version
+          must_fail systemctl --no-ask-password start docker
+          timeout 10 bash -c 'until grep -qx closed "$RUNNER_TEMP/connection"; do sleep 0.1; done'
           touch "$RUNNER_TEMP/try"
           timeout 10 bash -c 'until [[ -s "$RUNNER_TEMP/memory" ]]; do sleep 0.1; done'
-          grep -x closed "$RUNNER_TEMP/memory"
+          grep "/mem: Permission denied" "$RUNNER_TEMP/memory"
           for file in /tmp/dotnet-diagnostic-* /tmp/clr-debug-pipe-*; do
             must_fail test -r "$file"
             must_fail test -w "$file"
             must_fail rm -f "$file"
           done
 
-          sleep 60 &
-          kill -ABRT $!
+          cp /usr/bin/python3 "$RUNNER_TEMP/crash-after"
+          "$RUNNER_TEMP/crash-after" -c 'import os; os.abort()' || true
           sleep 10
-          must_fail grep . <(find /var/lib/systemd/coredump -name 'core.*')
+          dumps="$(find /var/lib/systemd/coredump /var/crash "$PWD" -name '*crash-after*' -o -name 'core*' -newer "$RUNNER_TEMP/crash-after")"
+          [[ -z "$dumps" ]]
 
       - name: uv still works
         run: uv run --no-project --with packaging==25.0 python -c 'import packaging'
@@ -179,7 +204,23 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        case: [no sudo at start, open memory, core dumps, open Docker, open diagnostics, missing pipes, leftover sudo]
+        case:
+          - no sudo at start
+          - open memory
+          - broken memory probe
+          - core dumps
+          - second Docker daemon
+          - diagnostics outside tmp
+          - open diagnostics connection
+          - moved diagnostics socket
+          - diagnostics symlink
+          - missing pipes
+          - leftover sudo
+          - unlisted sudo
+        # sudo-rs on 26.04 has no setting that hides the rules.
+        exclude:
+          - os: ubuntu-26.04
+            case: unlisted sudo
         include:
           - case: no sudo at start
             expected: passwordless sudo is needed
@@ -190,37 +231,74 @@ jobs:
             sabotage: |
               echo 1 > "$RUNNER_TEMP/stand-in"
               sudo mount --bind "$RUNNER_TEMP/stand-in" /proc/sys/kernel/yama/ptrace_scope
+          # Memory stays open as above, but root can't run the program that checks it.
+          - case: broken memory probe
+            expected: could not open the runner's memory before the lockdown
+            sabotage: |
+              echo 1 > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind "$RUNNER_TEMP/stand-in" /proc/sys/kernel/yama/ptrace_scope
+              echo 'runner ALL=(ALL) NOPASSWD:ALL, !/usr/bin/bash, !/usr/bin/env' | sudo tee /etc/sudoers.d/runner
           # sysctl exits 0 when the write is refused, so only reading the setting back catches this.
           - case: core dumps
             expected: core dumps are still on
             sabotage: |
               echo core > "$RUNNER_TEMP/stand-in"
               sudo mount --bind -o ro "$RUNNER_TEMP/stand-in" /proc/sys/kernel/core_pattern
-          - case: open Docker
-            expected: Docker is still reachable
+          - case: second Docker daemon
+            expected: a container daemon is still running
             sabotage: |
-              sudo systemd-run --socket-property=ListenStream=/run/second-docker.sock \
-                --socket-property=SocketMode=0666 \
-                /usr/lib/systemd/systemd-socket-proxyd /run/docker.sock
-              echo "DOCKER_HOST=unix:///run/second-docker.sock" >> "$GITHUB_ENV"
-              DOCKER_HOST=unix:///run/second-docker.sock docker version --format '{{.Server.Version}}'
-          - case: open diagnostics
-            expected: a .NET diagnostics socket is still open
+              sudo systemd-run dockerd --host unix:///run/second-docker.sock --group docker \
+                --containerd /run/containerd/containerd.sock --bridge none --iptables=false --ip6tables=false \
+                --data-root /var/lib/second-docker --exec-root /run/second-docker --pidfile /run/second-docker.pid
+              timeout 30 bash -c 'until docker -H unix:///run/second-docker.sock version; do sleep 0.5; done'
+          - case: diagnostics outside tmp
+            expected: a .NET diagnostics socket is outside /tmp
             sabotage: |
-              python3 - "$RUNNER_TEMP/dotnet-diagnostic-1-1-socket" <<'EOF' &
+              mkdir "$RUNNER_TEMP/a b"
+              python3 - "$RUNNER_TEMP/a b/dotnet-diagnostic-1-1-socket" <<'EOF' &
               import signal, socket, sys
               listener = socket.socket(socket.AF_UNIX)
               listener.bind(sys.argv[1])
               listener.listen()
               signal.pause()
               EOF
-              until [[ -S "$RUNNER_TEMP/dotnet-diagnostic-1-1-socket" ]]; do sleep 0.1; done
+              until [[ -S "$RUNNER_TEMP/a b/dotnet-diagnostic-1-1-socket" ]]; do sleep 0.1; done
+          - case: open diagnostics connection
+            expected: a process is already connected
+            sabotage: |
+              worker="$(pgrep -x Runner.Worker)"
+              python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket "$RUNNER_TEMP/connected" <<'EOF' &
+              import pathlib, signal, socket, sys
+              connection = socket.socket(socket.AF_UNIX)
+              connection.connect(sys.argv[1])
+              pathlib.Path(sys.argv[2]).touch()
+              signal.pause()
+              EOF
+              timeout 10 bash -c 'until [[ -e "$RUNNER_TEMP/connected" ]]; do sleep 0.1; done'
+          - case: moved diagnostics socket
+            expected: diagnostics files are not in /tmp
+            sabotage: mv /tmp/dotnet-diagnostic-"$(pgrep -x Runner.Worker)"-*-socket "$RUNNER_TEMP/moved"
+          - case: diagnostics symlink
+            expected: is not a socket or pipe
+            sabotage: |
+              install -m 0644 /dev/null "$RUNNER_TEMP/target"
+              ln -s "$RUNNER_TEMP/target" /tmp/dotnet-diagnostic-link
+            after: |
+              stat -c '%U %a' "$RUNNER_TEMP/target"
+              [[ "$(stat -c '%U %a' "$RUNNER_TEMP/target")" == "runner 644" ]]
           - case: missing pipes
-            expected: debugger pipes are not in /tmp
+            expected: diagnostics files are not in /tmp
             sabotage: rm /tmp/clr-debug-pipe-*
           - case: leftover sudo
             expected: sudo still works
             sabotage: echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee /etc/sudoers.d/second-grant
+          # The rule works without a password, but listing the rules needs one.
+          - case: unlisted sudo
+            expected: sudo still works
+            sabotage: |
+              echo 'Defaults listpw=always' | sudo tee /etc/sudoers.d/second-grant
+              echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee -a /etc/sudoers.d/second-grant
+            after: sudo -n /usr/bin/apt --version
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -239,3 +317,42 @@ jobs:
           fi
           echo "${output//::error/error}"
           grep -qF "$EXPECTED" <<<"$output"
+
+      - name: Check what the failed lockdown left behind
+        if: matrix.after
+        run: ${{ matrix.after }}
+
+  queued-connection:
+    name: Catches queued diagnostics connection (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A paused runner can't accept the connection, so it waits in the queue.
+      - name: The lockdown must fail while a connection is waiting
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          trap 'kill -CONT "$worker"' EXIT
+          kill -STOP "$worker"
+          status=0
+          python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket &> "$RUNNER_TEMP/output" <<'EOF' || status=$?
+          import socket, subprocess, sys
+          connection = socket.socket(socket.AF_UNIX)
+          connection.connect(sys.argv[1])
+          sys.exit(subprocess.run(["actions/lockdown-runner/lockdown.sh"]).returncode)
+          EOF
+          kill -CONT "$worker"
+          output="$(<"$RUNNER_TEMP/output")"
+          echo "${output//::error/error}"
+          if [[ "$status" == 0 ]]; then
+            echo "::error::the lockdown passed with a connection waiting"
+            exit 1
+          fi
+          grep -qF "a process is already connected" <<<"$output"
