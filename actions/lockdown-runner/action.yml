@@ -4,5 +4,6 @@ runs:
   using: composite
   steps:
     - name: Lock down runner
-      shell: bash
+      # With just "bash", the runner could find a program that an earlier step put in its search list.
+      shell: /usr/bin/bash -p -e {0}
       run: '"$GITHUB_ACTION_PATH/lockdown.sh"'

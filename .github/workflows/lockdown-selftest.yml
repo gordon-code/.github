@@ -198,6 +198,62 @@ jobs:
           key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           fail-on-cache-miss: true
 
+  stand-ins:
+    name: Ignores stand-in programs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env:
+      ROOT_PROGRAMS: bash chmod chown env false mount sudo systemctl sysctl true truncate
+      USER_PROGRAMS: awk grep id namei pgrep stat uname
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # Each one only writes a marker file with its own name.
+      - name: Put stand-in programs in /usr/local/bin
+        run: |
+          mkdir "$RUNNER_TEMP/ran"
+          tee "$RUNNER_TEMP/stand-in" <<EOF
+          #!/usr/bin/bash
+          echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
+          EOF
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS; do
+            install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
+          done
+
+      # From here on, steps need full paths, because they would find the stand-ins first too.
+      - name: "Control: sudo and the job find the stand-ins first"
+        shell: /usr/bin/bash -e {0}
+        run: |
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS; do
+            [[ "$(type -P "$name")" == "/usr/local/bin/$name" ]]
+            /usr/bin/sudo "$name"
+            /usr/bin/grep -Hx "Ran as user 0" "$RUNNER_TEMP/ran/$name"
+          done
+          /usr/bin/rm "$RUNNER_TEMP"/ran/*
+
+      # Bash first runs the file in BASH_ENV, unless it was told to ignore the environment.
+      - name: Run the action
+        uses: $/actions/lockdown-runner
+        env:
+          BASH_ENV: ${{ runner.temp }}/stand-in
+
+      - name: The lockdown ran none of them
+        if: success() || failure()
+        shell: /usr/bin/bash -e {0}
+        run: |
+          ran="$(/usr/bin/ls "$RUNNER_TEMP/ran")"
+          if [[ -n "$ran" ]]; then
+            /usr/bin/grep -r . "$RUNNER_TEMP/ran"
+            echo "::error::the lockdown ran stand-in programs: ${ran//$'\n'/ }"
+            exit 1
+          fi
+
   action-fails:
     name: Action fails the step (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -239,6 +295,10 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
         case:
+          - missing root program
+          - writable root program
+          - root program of another user
+          - writable program folder
           - no sudo at start
           - open memory
           - broken memory probe
@@ -259,6 +319,18 @@ jobs:
           - os: ubuntu-26.04
             case: unlisted sudo
         include:
+          - case: missing root program
+            expected: /usr/bin/truncate is missing
+            sabotage: sudo mv /usr/bin/truncate /usr/bin/moved-truncate
+          - case: writable root program
+            expected: "could be replaced through: truncate"
+            sabotage: sudo chmod o+w /usr/bin/truncate
+          - case: root program of another user
+            expected: "could be replaced through: truncate"
+            sabotage: sudo chown runner /usr/bin/truncate
+          - case: writable program folder
+            expected: "could be replaced through: sbin"
+            sabotage: sudo chmod o+w /usr/sbin
           - case: no sudo at start
             expected: passwordless sudo is needed
             sabotage: sudo truncate -s 0 /etc/sudoers.d/runner
@@ -415,7 +487,7 @@ jobs:
 
   report:
     name: Report result on main
-    needs: [latch, action, action-fails, missing-protection, queued-connection]
+    needs: [latch, action, stand-ins, action-fails, missing-protection, queued-connection]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
