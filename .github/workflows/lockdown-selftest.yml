@@ -204,7 +204,7 @@ jobs:
     timeout-minutes: 5
     env:
       ROOT_PROGRAMS: bash chmod chown env false mount sudo sysctl systemctl true truncate
-      # Programs that the script finds through its own PATH. Nothing checks this list, so keep it up to date.
+      # The script finds these by name. It sets PATH once for all of them, so the list doesn't have to be complete.
       USER_PROGRAMS: awk grep id namei pgrep stat uname
     strategy:
       fail-fast: false
@@ -221,13 +221,14 @@ jobs:
           echo "$called"
           [[ "$called" == "$ROOT_PROGRAMS" ]]
 
-      # The stand-in for this name is the only program with it.
-      - name: Make a root program start another one by name
+      # This sysctl runs a stand-in if it got sudo's search list or sudo's variables.
+      - name: Make sysctl report what it got from sudo
         run: |
           sudo mv /usr/sbin/sysctl /usr/sbin/real-sysctl
           sudo tee /usr/sbin/sysctl <<'EOF'
           #!/usr/bin/bash
           started-by-sysctl
+          [[ ! -v SUDO_USER ]] || /usr/local/bin/started-by-sysctl
           exec /usr/sbin/real-sysctl "$@"
           EOF
           sudo chmod 0755 /usr/sbin/sysctl
@@ -268,14 +269,15 @@ jobs:
         env:
           BASH_ENV: ${{ runner.temp }}/stand-in
 
-      - name: The lockdown ran none of them
+      # System services search /usr/local/bin too, so one of them could also have run a stand-in.
+      - name: None of them ran during the lockdown
         if: success() || failure()
         shell: /usr/bin/bash -e {0}
         run: |
           ran="$(/usr/bin/ls "$RUNNER_TEMP/ran")"
           if [[ -n "$ran" ]]; then
             /usr/bin/grep -r . "$RUNNER_TEMP/ran"
-            echo "::error::the lockdown ran stand-in programs: ${ran//$'\n'/ }"
+            echo "::error::stand-in programs ran during the lockdown:${ran//$'\n'/ }"
             exit 1
           fi
 
@@ -324,7 +326,8 @@ jobs:
           - root program that is not executable
           - writable root program
           - root program of another user
-          - writable program folder
+          - program folder with an ACL
+          - unlisted root program
           - no sudo at start
           - open memory
           - broken memory probe
@@ -352,14 +355,17 @@ jobs:
             expected: /usr/bin/mount is missing or not executable
             sabotage: sudo chmod a-x /usr/bin/mount
           - case: writable root program
-            expected: "could replace programs that run as root: /usr/bin/mount (mount)"
+            expected: "not writable by a group or everyone: /usr/bin/mount (mount)"
             sabotage: sudo chmod o+w /usr/bin/mount
           - case: root program of another user
-            expected: "could replace programs that run as root: /usr/bin/mount (mount)"
+            expected: "not writable by a group or everyone: /usr/bin/mount (mount)"
             sabotage: sudo chown runner /usr/bin/mount
-          - case: writable program folder
-            expected: "could replace programs that run as root: /usr/sbin/sysctl (sbin)"
-            sabotage: sudo chmod g+w /usr/sbin
+          - case: program folder with an ACL
+            expected: "not writable by a group or everyone: /usr/sbin/sysctl (sbin)"
+            sabotage: sudo setfacl -m u:runner:rwx /usr/sbin
+          - case: unlisted root program
+            expected: /usr/sbin/sysctl is not on the list
+            sabotage: sed -i 's| /usr/sbin/sysctl$||' actions/lockdown-runner/lockdown.sh
           - case: no sudo at start
             expected: passwordless sudo is needed
             sabotage: sudo truncate -s 0 /etc/sudoers.d/runner

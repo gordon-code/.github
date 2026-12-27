@@ -22,13 +22,13 @@ for program in "${root_programs[@]}"; do
   [[ -f "$program" && -x "$program" ]] || fail "$program is missing or not executable"
 done
 # namei lists the mode and owner of every folder, link and file on the way to a program.
-# All must belong to root. The 6th and 9th letters of a mode are write access for the
-# group, which includes access given by an ACL, and for everyone. A link's own mode means nothing.
+# The 6th and 9th letters of a mode are write access for the group and for everyone.
+# Access given by an ACL shows as group write. A link's own mode means nothing.
 changeable="$(namei -mo "${root_programs[@]}" | awk '
   $1 == "f:" { program = $2; next }
   $2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/) { print program " (" $4 ")" }
 ')" || fail "could not check who can change the programs that run as root"
-[[ -z "$changeable" ]] || fail "another user could replace programs that run as root: ${changeable//$'\n'/, }"
+[[ -z "$changeable" ]] || fail "programs that run as root must be owned by root and not writable by a group or everyone: ${changeable//$'\n'/, }"
 
 # env -i drops the variables that sudo passes on, and the new PATH keeps sudo's
 # search list away from anything these programs start.
