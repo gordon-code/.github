@@ -32,12 +32,19 @@ jobs:
       - &prepare
         name: Put stand-in programs in /usr/local/bin
         run: |
+          sudo mv /usr/sbin/sysctl /usr/sbin/real-sysctl
+          sudo tee /usr/sbin/sysctl <<'EOF'
+          #!/usr/bin/bash
+          started-by-sysctl
+          exec /usr/sbin/real-sysctl "$@"
+          EOF
+          sudo chmod 0755 /usr/sbin/sysctl
           mkdir "$RUNNER_TEMP/ran"
           tee "$RUNNER_TEMP/stand-in" <<EOF
           #!/usr/bin/bash
           echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
           EOF
-          for name in $ROOT_PROGRAMS $USER_PROGRAMS; do
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
           done
       - name: Run the action
@@ -76,8 +83,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        change: [unchanged, names only, names and clean PATH, environment files]
+        change: [unchanged, names only, names and clean PATH, environment files, no clean environment, no PATH]
         include:
+          - change: no clean environment
+            edit: 's|/usr/bin/env -i PATH=/usr/sbin:/usr/bin LC_ALL=C|/usr/bin/env LC_ALL=C|'
+          - change: no PATH
+            edit: 's|env -i PATH=/usr/sbin:/usr/bin|env -i|'
           - change: unchanged
             edit: ""
           - change: names only
