@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Every protection needs proof that it works. Anything else fails the job.
-# -p ignores shell functions and start-up files that earlier steps left in the environment.
+# -p ignores the start-up file that an earlier step may have set in BASH_ENV.
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -19,7 +19,7 @@ root_programs=(
   /usr/bin/sudo /usr/bin/systemctl /usr/bin/true /usr/bin/truncate /usr/sbin/sysctl
 )
 for program in "${root_programs[@]}"; do
-  [[ -f "$program" && -x "$program" ]] || fail "$program is missing"
+  [[ -f "$program" && -x "$program" ]] || fail "$program is missing or not executable"
 done
 # namei lists the mode and owner of every folder, link and file on the way to a program.
 # A link's own mode means nothing.

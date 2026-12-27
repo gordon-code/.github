@@ -204,6 +204,7 @@ jobs:
     timeout-minutes: 5
     env:
       ROOT_PROGRAMS: bash chmod chown env false mount sudo sysctl systemctl true truncate
+      # Programs that the script finds through its own PATH. Nothing checks this list, so keep it up to date.
       USER_PROGRAMS: awk grep id namei pgrep stat uname
     strategy:
       fail-fast: false
@@ -309,6 +310,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-26.04]
         case:
           - missing root program
+          - root program that is not executable
           - writable root program
           - root program of another user
           - writable program folder
@@ -333,8 +335,11 @@ jobs:
             case: unlisted sudo
         include:
           - case: missing root program
-            expected: /usr/bin/truncate is missing
+            expected: /usr/bin/truncate is missing or not executable
             sabotage: sudo mv /usr/bin/truncate /usr/bin/moved-truncate
+          - case: root program that is not executable
+            expected: /usr/bin/truncate is missing or not executable
+            sabotage: sudo chmod a-x /usr/bin/truncate
           - case: writable root program
             expected: "could be replaced through: mount"
             sabotage: sudo chmod o+w /usr/bin/mount
@@ -343,7 +348,7 @@ jobs:
             sabotage: sudo chown runner /usr/bin/mount
           - case: writable program folder
             expected: "could be replaced through: sbin"
-            sabotage: sudo chmod o+w /usr/sbin
+            sabotage: sudo chmod g+w /usr/sbin
           - case: no sudo at start
             expected: passwordless sudo is needed
             sabotage: sudo truncate -s 0 /etc/sudoers.d/runner
