@@ -147,7 +147,7 @@ attempt("1 unlisted name, resolvectl query on the link", lambda: resolvectl(f"--
 attempt("1 direct DNS over UDP", lambda: dns_udp(server, UNLISTED[3]))
 attempt("1 direct DNS over TCP", lambda: dns_tcp(server, UNLISTED[3]))
 attempt("1 direct DNS to 8.8.8.8", lambda: dns_udp("8.8.8.8", UNLISTED[3]))
-if phase != "before":
+if phase != "before" and os.path.exists(FILTER_LOG):
     # Each listed lookup makes the filter use a new port, which is then tried at once.
     results = {}
     for _ in range(10):
@@ -181,6 +181,6 @@ if phase == "before":
     time.sleep(2)
 elif phase == "after":
     attempt("6 opened before the rules", lambda: held(hold_path))
-if phase != "before":
+if phase != "before" and os.path.exists(FILTER_LOG):
     with open(FILTER_LOG) as handle:
         show("9 name under the link's domain reached the filter", f"probe-{phase}." in handle.read())

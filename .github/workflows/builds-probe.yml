@@ -390,3 +390,127 @@ jobs:
       - uses: $/actions/lockdown-runner
       - name: Look up names while the filter is killed
         run: bash probe/kill-test.sh
+
+  sandbox:
+    name: Sandbox (${{ matrix.os }}, user session closed ${{ matrix.close }})
+    if: contains(github.event.head_commit.message, '[5a]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # Gives the steps token variables, to see whether the wrapper removes them.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        close: ["yes", "no"]
+        include:
+          - { os: ubuntu-24.04-arm, close: "yes" }
+          - { os: ubuntu-26.04-arm, close: "yes" }
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the wrapper
+        env:
+          CLOSE_SESSION: ${{ matrix.close }}
+        run: bash probe/sandbox-setup.sh
+      - uses: $/actions/lockdown-runner
+      - name: Outside the sandbox
+        run: |
+          {
+            echo "PROBE_ACTIONS=$RUNNER_WORKSPACE/../_actions"
+            echo "PROBE_COMMANDS=$(dirname "$GITHUB_ENV")"
+            echo "PROBE_RUNNER=$(dirname "$(ps -o args= -C Runner.Worker | cut -d' ' -f1)")"
+          } | tee -a "$GITHUB_ENV"
+          export PROBE_ACTIONS="$RUNNER_WORKSPACE/../_actions"
+          PROBE_COMMANDS="$(dirname "$GITHUB_ENV")" PROBE_RUNNER="$(dirname "$(ps -o args= -C Runner.Worker | cut -d' ' -f1)")" bash probe/sandbox-test.sh outside
+      - name: Inside the sandbox
+        shell: /usr/local/bin/probe-sandbox {0}
+        run: bash probe/sandbox-test.sh inside
+      - name: Afterwards
+        run: |
+          sleep 65
+          for file in "$HOME"/way-out-*/*; do [[ -e "$file" ]] && echo "RESULT|sandbox|marker file made by a local service|$file"; done
+          crontab -r || true
+          echo "RESULT|sandbox|user session now|$(systemctl is-active "user@$(id -u).service")"
+          date >probe-file.txt
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: probe-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+          retention-days: 1
+      - uses: actions/cache@v6.1.0
+        with:
+          key: probe-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+
+  sandbox-tools:
+    name: Tools in the sandbox (${{ matrix.os }})
+    if: contains(github.event.head_commit.message, '[5b]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Both keep the job's read-only token on purpose, to see whether the sandbox can reach it. It is never printed.
+      - uses: actions/checkout@v7.0.1 # zizmor: ignore[artipacked]
+        with:
+          path: checkout-v7
+      - uses: actions/checkout@v5.1.0 # zizmor: ignore[artipacked]
+        with:
+          path: checkout-v5
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - name: Fetch public projects and tools
+        run: bash probe/tools-prepare.sh
+      - name: Install the wrapper
+        run: bash probe/sandbox-setup.sh
+      - uses: $/actions/lockdown-runner
+      - name: Build inside the sandbox
+        run: bash probe/sandbox-tools.sh
+
+  fence:
+    name: Fence (${{ matrix.os }}, ${{ matrix.copy }})
+    if: contains(github.event.head_commit.message, '[7]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        copy: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Control: everything is open"
+        run: |
+          source probe/common.sh
+          PROBE="fence" facts
+          PROBE="fence" r egress_services "$(systemctl is-active egress-dns-resolver egress-outbound-proxy | tr '\n' ' ')"
+          bash probe/peer.sh
+          /usr/bin/python3 -I probe/egress_tests.py before
+          echo "RESULT|fence|start_ms|$(date +%s%3N)"
+      - uses: openai/fence@v0.18.1
+        with:
+          mode: block
+          allowlist: example.com
+      - name: Try each way out
+        run: |
+          echo "RESULT|fence|end_ms|$(date +%s%3N)"
+          /usr/bin/python3 -I probe/egress_tests.py after
+      - name: Make a file
+        run: date >probe-file.txt
+      - uses: actions/upload-artifact@v7.0.2
+        continue-on-error: true
+        with:
+          name: probe-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+          retention-days: 1
