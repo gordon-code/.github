@@ -5,6 +5,10 @@ on:
     paths:
       - actions/lockdown-runner/**
       - .github/workflows/lockdown-selftest.yml
+  # GitHub changes the runner images without notice, so a change here isn't the only way to break the action.
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -56,11 +60,11 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
 
@@ -117,7 +121,7 @@ jobs:
             { : < /proc/$worker/mem && echo open; } > '$RUNNER_TEMP/memory' 2>&1"
 
       - name: Run the action
-        uses: ./actions/lockdown-runner
+        uses: $/actions/lockdown-runner
 
       - name: Everything is closed after it
         run: |
@@ -151,12 +155,12 @@ jobs:
         run: uv run --no-project --with packaging==25.0 python -c 'import packaging'
 
       - name: npm still works
-        run: npm install --prefix "$RUNNER_TEMP/npm" --ignore-scripts --no-audit --no-fund semver@7.7.2
+        run: npm install --prefix "$RUNNER_TEMP/npm" --ignore-scripts --no-audit --no-fund semver@7.7.2 # zizmor: ignore[adhoc-packages] this tests that installing a package works
 
       - name: Write a file to cache
         run: mkdir cached && touch cached/file
 
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/save@v6.1.0
         with:
           path: cached
           key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -164,7 +168,7 @@ jobs:
       - name: Delete it
         run: rm -r cached
 
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@v6.1.0
         with:
           path: cached
           key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -179,7 +183,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -189,12 +193,18 @@ jobs:
       - name: Run the action
         id: lockdown
         continue-on-error: true
-        uses: ./actions/lockdown-runner
+        uses: $/actions/lockdown-runner
 
-      - name: The action must have failed
+      # The error text can't be read here, so the machine's state has to show the reason.
+      # The action empties the runner's sudo rules in its last check, so if they are empty,
+      # every earlier check passed and only the leftover sudo can have failed it.
+      - name: The action must have failed because sudo still works
         env:
           OUTCOME: ${{ steps.lockdown.outcome }}
-        run: '[[ "$OUTCOME" == failure ]]'
+        run: |
+          [[ "$OUTCOME" == failure ]]
+          sudo -n test -f /etc/sudoers.d/runner
+          sudo -n test ! -s /etc/sudoers.d/runner
 
   missing-protection:
     name: Catches ${{ matrix.case }} (${{ matrix.os }})
@@ -300,12 +310,12 @@ jobs:
               echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee -a /etc/sudoers.d/second-grant
             after: sudo -n /usr/bin/apt --version
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Break one protection
-        run: ${{ matrix.sabotage }}
+        run: ${{ matrix.sabotage }} # zizmor: ignore[template-injection] fixed text from the matrix above
 
       - name: The lockdown must fail for that reason
         env:
@@ -320,7 +330,7 @@ jobs:
 
       - name: Check what the failed lockdown left behind
         if: matrix.after
-        run: ${{ matrix.after }}
+        run: ${{ matrix.after }} # zizmor: ignore[template-injection] fixed text from the matrix above
 
   queued-connection:
     name: Catches queued diagnostics connection (${{ matrix.os }})
@@ -331,7 +341,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -356,3 +366,30 @@ jobs:
             exit 1
           fi
           grep -qF "a process is already connected" <<<"$output"
+
+  report:
+    name: Report result on main
+    needs: [latch, action, action-fails, missing-protection, queued-connection]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write # Needed to open, comment on and close the failure issue
+    steps:
+      - name: Open an issue on failure, close it on success
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Lockdown self-test is failing on main
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # A job that times out counts as cancelled.
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          if [[ "$FAILED" == false ]]; then
+            [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
+          elif [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --assignee wgordon17 --body "The lockdown action may stop or fail to protect jobs that use it. A runner image change is the likely cause if nothing changed here. Failed run: $RUN_URL"
+          fi
