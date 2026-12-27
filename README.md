@@ -42,17 +42,17 @@ It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` r
 | Turns off core dumps | Crashing a process no longer leaves a readable copy of its memory. |
 | Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
 | Stops Docker, containerd and Podman's root service | Docker no longer works, through any address or any connection already open. It would otherwise give root. |
-| Makes `/usr` and `/opt` read-only | The rest of the job can't add or change anything there. The images let every user write to most of both, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
+| Makes `/usr`, `/opt` and `/var/lib/gems` read-only | The rest of the job can't add or change anything there. The images let every user write to hundreds of thousands of files and folders there, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
 | Empties `/etc/sudoers.d/runner` | `sudo` no longer works. |
 
-For `/usr` and `/opt`, the self-test shows that the write access existed and is gone. It doesn't show whether that access could have been used to get root.
+For these folders, the self-test shows that the write access existed and is gone. It doesn't show whether that access could have been used to get root.
 
 It checks each change and fails the job unless it can tell that the change worked. A change to the runner image can therefore stop a job until the action is fixed or removed.
 
 ### What it does not protect
 
 - **Secrets that third-party code can reach directly.** That means secrets you pass to it, and secrets used in any step after it has run. It shares a user with every other step, so it can tamper with the commands and actions they use.
-- **Anything that ran before it.** Earlier code may already have read memory or changed the machine. Files and folders it already has open stay open, including the runner's debugger pipes and anything in `/usr` or `/opt`. So do files there that it linked or mounted somewhere else. Root processes it started keep running.
+- **Anything that ran before it.** Earlier code may already have read memory or changed the machine. Files and folders it already has open stay open, including the runner's debugger pipes and anything in `/usr` or `/opt`. Files there also stay writable through links or mounts it made somewhere else. Root processes it started keep running.
 - **Tokens on disk**, such as `docker login` or the credentials `actions/checkout` keeps by default.
 - **Environment variables of running steps.** Processes of the same user can still read them in `/proc`.
 - **Publishing identity.** A job with `id-token: write` lets any of its steps get an identity token. Build and publish in separate jobs instead.
@@ -70,7 +70,9 @@ Steps after it can't use `sudo`, Docker, `gdb`, `strace` or core dumps. Do that 
 Nothing can add to or update the tools in `/usr` and `/opt` after it. That includes:
 
 - `apt`, `npm install --global` and `pipx install`
-- setup actions that download a tool, because they save it in `/opt/hostedtoolcache` or, for .NET, `/usr/share/dotnet`
+- setup actions that save a tool in `/opt/hostedtoolcache` or, for .NET, `/usr/share/dotnet`
+- `corepack enable`
+- `pip install` into the Python from `actions/setup-python`; use a virtual environment instead
 - additions to the preinstalled Android SDK, vcpkg, Ruby or Conda
 
 Do this before it, or install into the home folder. For npm, set `NPM_CONFIG_PREFIX="$HOME/.local"`.
