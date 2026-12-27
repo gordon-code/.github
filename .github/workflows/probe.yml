@@ -354,23 +354,3 @@ jobs:
             exit 1
           fi
           grep -qF "a process is already connected" <<<"$output"
-
-  old-connection:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-26.04]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: 73bd8f891f6e9c5f44ad2386a9893bda1411ce8b
-      - run: |
-          python3 - <<'PY'
-          import socket, subprocess
-          s = socket.socket(socket.AF_UNIX); s.connect("/run/docker.sock"); s.settimeout(5)
-          subprocess.run(["actions/lockdown-runner/lockdown.sh"], check=True)
-          s.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
-          print("RESULT old action, connection opened before:", s.recv(100).split(b"\r\n")[0], flush=True)
-          PY

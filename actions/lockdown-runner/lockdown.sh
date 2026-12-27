@@ -52,10 +52,10 @@ sudo chmod 0000 "${diagnostics[@]}" || fail "could not close the .NET diagnostic
 for file in "${diagnostics[@]}"; do
   [[ "$(stat -c '%u %a' "$file")" == "0 0" ]] || fail "$file is still open"
 done
-# The kernel lists every socket with its path. State 03 is an open connection.
+# The kernel lists every socket with its path. State 01 is a socket without a connection.
 sockets="$(grep -F dotnet-diagnostic- /proc/net/unix)" || fail "could not list the .NET diagnostics sockets"
 while read -r _ _ _ _ _ state _ path; do
-  [[ "$state" != 03 ]] || fail "a process is already connected to a .NET diagnostics socket"
+  [[ "$state" == 01 ]] || fail "a process is already connected to a .NET diagnostics socket"
   [[ "$path" == /tmp/dotnet-diagnostic-* ]] || fail "a .NET diagnostics socket is outside /tmp"
 done <<<"$sockets"
 
