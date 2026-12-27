@@ -36,6 +36,7 @@ jobs:
           sudo tee /usr/sbin/sysctl <<'EOF'
           #!/usr/bin/bash
           started-by-sysctl
+          [[ ! -v SUDO_USER ]] || /usr/local/bin/started-by-sysctl
           exec /usr/sbin/real-sysctl "$@"
           EOF
           sudo chmod 0755 /usr/sbin/sysctl
@@ -83,8 +84,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        change: [unchanged, names only, names and clean PATH, environment files, no clean environment, no PATH]
+        change: [unchanged, names only, names and clean PATH, environment files, no clean environment, no PATH, sudo variables kept]
         include:
+          - change: sudo variables kept
+            edit: 's|/usr/bin/env -i PATH|/usr/bin/env PATH|'
           - change: no clean environment
             edit: 's|/usr/bin/env -i PATH=/usr/sbin:/usr/bin LC_ALL=C|/usr/bin/env LC_ALL=C|'
           - change: no PATH
