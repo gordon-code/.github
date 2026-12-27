@@ -1,0 +1,74 @@
+name: Runner inventory
+
+on:
+  push:
+    branches: [chore/lockdown-inventory]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Reads permissions, services and open files. Changes nothing.
+jobs:
+  inventory:
+    name: Inventory (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+    steps:
+      - name: Machine
+        run: |
+          id
+          uname -rm
+          sudo --version
+          findmnt --real -o TARGET,SOURCE,FSTYPE,OPTIONS
+
+      - name: Writable system folders and files
+        run: |
+          list="$RUNNER_TEMP/writable"
+          time find / -xdev \( -path /proc -o -path /sys -o -path /home -o -path /tmp \) -prune -o ! -type l -writable -printf '%y %m %u:%g %p\n' > "$list" 2>/dev/null || true
+          wc -l "$list"
+          echo "By top folders:"
+          awk '{print $1, $2, $3, $4}' "$list" | awk '{n=split($4,p,"/"); print $1, $2, $3, "/" p[2] "/" p[3] "/" p[4]}' | sort | uniq -c | sort -rn | head -n 70
+
+      - name: Writable paths outside the large trees
+        run: grep -vE ' /(opt|usr/share|usr/local|imagegeneration)/' "$RUNNER_TEMP/writable" | head -n 80
+
+      - name: Folders on the way to the runner
+        run: |
+          for name in Runner.Listener Runner.Worker; do
+            pid="$(pgrep -x "$name")"
+            exe="$(sudo readlink "/proc/$pid/exe")"
+            echo "$name $pid $exe"
+            namei -l "$exe"
+          done
+          ls -la /home/runner /home/runner/actions-runner
+
+      - name: Root processes, services and timers
+        run: |
+          ps -U 0 -u 0 -o pid,ppid,user,args --ppid 2 -N | cut -c1-160
+          systemctl list-units --type=service,socket --state=running,listening --no-pager --plain
+          systemctl list-timers --all --no-pager --plain
+
+      - name: Listening sockets
+        run: |
+          sudo ss -xlnp | cut -c1-200
+          sudo ss -tulnp | cut -c1-200
+
+      - name: Open files of the runner user's processes
+        run: |
+          for pid in $(pgrep -u "$(id -u)"); do
+            echo "== $pid $(cat "/proc/$pid/comm")"
+            sudo ls -l "/proc/$pid/fd" | awk 'NR > 1 {print $9, $11, $12}'
+          done | head -n 150
+
+      - name: Set-user-ID programs and the user's groups
+        run: |
+          find / -xdev -perm /6000 -type f -printf '%m %u:%g %p\n' 2>/dev/null || true
+          find / -xdev \( -group docker -o -group adm -o -group systemd-journal \) -printf '%y %m %u:%g %p\n' 2>/dev/null | head -n 40 || true
