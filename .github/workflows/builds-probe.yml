@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -195,3 +195,198 @@ jobs:
       - uses: $/actions/lockdown-runner
       - name: Use the containers
         run: bash probe/services-test.sh
+
+  observe:
+    name: Observe (${{ matrix.os }}, ${{ matrix.copy }})
+    if: contains(github.event.head_commit.message, '[3]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write # Requests one token, to see which host that needs. The token is not used or printed.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        include:
+          - { os: ubuntu-24.04-arm, copy: 1 }
+          - { os: ubuntu-26.04-arm, copy: 1 }
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record names and addresses
+        run: |
+          source probe/common.sh
+          PROBE="observe" facts
+          bash probe/observe-setup.sh
+          bash probe/peer.sh
+      - uses: $/actions/lockdown-runner
+      - name: Contact public hosts
+        run: bash probe/contact.sh
+      - name: Request an identity token
+        run: |
+          curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=builds-probe" | jq -r '"RESULT|network|id-token|\(.value | length > 100)"'
+      - name: Make a file
+        run: date >probe-file.txt
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: probe-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+          retention-days: 1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: probe-${{ github.job }}-${{ strategy.job-index }}
+          path: downloaded
+      - uses: actions/cache/save@v6.1.0
+        with:
+          key: probe-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          key: probe-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+          fail-on-cache-miss: true
+      - name: Show what was recorded
+        if: always()
+        run: |
+          sleep 2
+          /usr/bin/python3 -I probe/show.py observe
+          grep -oE '"question":\[[^]]*\]' /run/builds-probe/monitor.json | grep -oE '"name":"[^"]*"' | sort | uniq -c | sort -rn | head -40
+
+  block:
+    name: Block (${{ matrix.os }}, ${{ matrix.order }} order, ${{ matrix.copy }})
+    if: contains(github.event.head_commit.message, '[4a]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        order: [right]
+        copy: [1, 2, 3]
+        include:
+          - { os: ubuntu-24.04-arm, order: right, copy: 1 }
+          - { os: ubuntu-26.04-arm, order: right, copy: 1 }
+          - { os: ubuntu-24.04, order: wrong, copy: 1 }
+          - { os: ubuntu-26.04, order: wrong, copy: 1 }
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Control: everything is open"
+        run: |
+          source probe/common.sh
+          PROBE="block" facts
+          bash probe/peer.sh
+          /usr/bin/python3 -I probe/egress_tests.py before
+      - name: Block
+        env:
+          ORDER: ${{ matrix.order }}
+          ROOT_TESTS: "yes"
+        run: bash probe/block-setup.sh
+      - uses: $/actions/lockdown-runner
+      - name: Try each way out
+        run: /usr/bin/python3 -I probe/egress_tests.py after
+      - name: Try again after root cleared the link's servers and renewed the address
+        run: |
+          for _ in $(seq 120); do [[ -e /run/builds-probe/root-tests.done ]] && break; sleep 1; done
+          cat /run/builds-probe/root-tests.txt
+          /usr/bin/python3 -I probe/egress_tests.py later
+      - name: Show the filter's log and the counters
+        if: always()
+        run: |
+          sleep 2
+          /usr/bin/python3 -I probe/show.py block
+          cut -d' ' -f2- /run/builds-probe-filter/filter.log | grep -v '^PORT' | sed -E 's/ [0-9.]+ms//' | sort | uniq -c | sort -rn | head -60
+          grep -E 'counter' /run/builds-probe/nft.txt
+
+  block-job:
+    name: Runner under blocking (${{ matrix.os }}, watchdog host ${{ matrix.watchdog }})
+    if: contains(github.event.head_commit.message, '[4b]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write # Requests one token through the filter. The token is not used or printed.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        watchdog: ["yes", "no"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Block
+        env:
+          WATCHDOG: ${{ matrix.watchdog }}
+        run: |
+          source probe/common.sh
+          PROBE="block-job" facts
+          bash probe/block-setup.sh
+      - uses: $/actions/lockdown-runner
+      - name: Check out again
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          path: again
+      - name: Request an identity token
+        run: |
+          curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=builds-probe" | jq -r '"RESULT|network|id-token|\(.value | length > 100)"'
+      - name: Make a file
+        run: |
+          date >probe-file.txt
+          echo "Summary written under blocking" >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: probe-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+          retention-days: 1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: probe-${{ github.job }}-${{ strategy.job-index }}
+          path: downloaded
+      - uses: actions/cache/save@v6.1.0
+        with:
+          key: probe-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          key: probe-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
+          path: probe-file.txt
+          fail-on-cache-miss: true
+      - name: Run for 20 minutes
+        run: |
+          for minute in $(seq 20); do sleep 60; echo "minute $minute"; done
+      - name: Show the filter's log and the counters
+        if: always()
+        run: |
+          /usr/bin/python3 -I probe/show.py block-job
+          cut -d' ' -f2- /run/builds-probe-filter/filter.log | grep -v '^PORT' | sed -E 's/ [0-9.]+ms//' | sort | uniq -c | sort -rn | head -60
+          grep -E 'counter' /run/builds-probe/nft.txt
+
+  block-kill:
+    name: Filter killed (${{ matrix.os }}, restart ${{ matrix.restart }})
+    if: contains(github.event.head_commit.message, '[4c]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        restart: ["yes", "no"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Block
+        env:
+          KILL_AFTER: "20"
+          RESTART: ${{ matrix.restart }}
+        run: bash probe/block-setup.sh
+      - uses: $/actions/lockdown-runner
+      - name: Look up names while the filter is killed
+        run: bash probe/kill-test.sh

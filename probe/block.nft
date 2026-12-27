@@ -1,0 +1,25 @@
+# FILTER_UID, UPSTREAM and the order of the two marked rules are filled in by block-setup.sh.
+table inet lockdown_probe {
+  chain dns {
+    meta skuid FILTER_UID ip daddr UPSTREAM udp dport 53 counter accept
+    counter comment "dns refused"
+    add @refused { meta skuid . ip daddr . meta l4proto . th dport }
+    reject with icmpx type admin-prohibited
+  }
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oifname "lo" ip daddr { 127.0.0.2, 127.0.0.100 } counter add @refused { meta skuid . ip daddr . meta l4proto . th dport } reject with icmpx type admin-prohibited comment "local egress services"
+    oifname "lo" accept
+    WRONG_ORDER
+    meta l4proto { tcp, udp } th dport 53 jump dns
+    ip daddr 168.63.129.16 tcp dport { 80, 32526 } meta skuid 0 counter accept comment "cloud agent"
+    ip daddr UPSTREAM udp dport 67 meta skuid "systemd-network" counter accept comment "address renewal"
+    ip daddr { 168.63.129.16, 169.254.169.254 } counter add @refused { meta skuid . ip daddr . meta l4proto . th dport } reject with icmpx type admin-prohibited comment "cloud addresses refused"
+    meta l4proto tcp ct state established counter accept
+    ip daddr . tcp dport @allowed counter accept
+    counter comment "refused"
+    meta l4proto { tcp, udp } add @refused { meta skuid . ip daddr . meta l4proto . th dport }
+    meta l4proto { tcp, udp } add @refused6 { ip6 daddr . meta l4proto . th dport }
+    reject with icmpx type admin-prohibited
+  }
+}
