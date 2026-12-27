@@ -81,7 +81,11 @@ def parse(data):
             pos += kind * 4
 
 
-cpus = [name for name in os.listdir(f"{INSTANCE}/per_cpu") if name.startswith("cpu")]
+# A processor that is off has no buffer, so only those that are on are read.
+cpus = []
+for part in read("/sys/devices/system/cpu/online").strip().split(","):
+    first, _, last = part.partition("-")
+    cpus += [f"cpu{n}" for n in range(int(first), int(last or first) + 1)]
 pipes = [os.open(f"{INSTANCE}/per_cpu/{cpu}/trace_pipe_raw", os.O_RDONLY | os.O_NONBLOCK) for cpu in cpus]
 
 
@@ -155,5 +159,5 @@ while True:
         client.settimeout(2)
         try:
             client.sendall(json.dumps(report()).encode())
-        except OSError:
-            pass
+        except OSError as error:
+            print("client:", repr(error), flush=True)
