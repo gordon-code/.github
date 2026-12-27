@@ -238,6 +238,13 @@ jobs:
           /usr/bin/rm "$RUNNER_TEMP"/ran/*
 
       # Bash first runs the file in BASH_ENV, unless it was told to ignore the environment.
+      - name: "Control: bash runs the stand-in from its environment"
+        shell: /usr/bin/bash -e {0}
+        run: |
+          BASH_ENV="$RUNNER_TEMP/stand-in" /usr/bin/bash -c :
+          /usr/bin/grep -Hx "Ran as user $EUID" "$RUNNER_TEMP/ran/bash"
+          /usr/bin/rm "$RUNNER_TEMP/ran/bash"
+
       - name: Run the action
         uses: $/actions/lockdown-runner
         env:

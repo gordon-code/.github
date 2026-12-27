@@ -1,4 +1,4 @@
-#!/usr/bin/bash -p
+#!/bin/bash -p
 # Every protection needs proof that it works. Anything else fails the job.
 # -p ignores shell functions and start-up files that earlier steps left in the environment.
 set -euo pipefail
