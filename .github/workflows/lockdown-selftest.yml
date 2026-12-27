@@ -256,7 +256,7 @@ jobs:
           for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             [[ "$(type -P "$name")" == "/usr/local/bin/$name" ]]
             /usr/bin/sudo "$name"
-            /usr/bin/grep -H "Ran as user 0,""$RUNNER_TEMP/ran/$name"
+            /usr/bin/grep -H "Ran as user 0," "$RUNNER_TEMP/ran/$name"
           done
           /usr/bin/rm "$RUNNER_TEMP"/ran/*
 
@@ -269,7 +269,7 @@ jobs:
       - name: "Control: bash runs the stand-in from its environment"
         run: |
           BASH_ENV="$RUNNER_TEMP/stand-in" /usr/bin/bash -c :
-          /usr/bin/grep -H "Ran as user $EUID,""$RUNNER_TEMP/ran/bash"
+          /usr/bin/grep -H "Ran as user $EUID," "$RUNNER_TEMP/ran/bash"
           /usr/bin/rm "$RUNNER_TEMP/ran/bash"
 
       - name: Run the action
