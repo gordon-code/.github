@@ -32,3 +32,166 @@ jobs:
           persist-credentials: false
       - name: Read the state of the machine
         run: bash probe/recon.sh
+
+  report:
+    name: Report step (${{ matrix.os }}, ${{ matrix.last }})
+    if: contains(github.event.head_commit.message, '[1]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        last: [passes, fails]
+        include:
+          - { os: ubuntu-24.04-arm, last: passes }
+          - { os: ubuntu-26.04-arm, last: passes }
+    steps:
+      # Its end step shows what runs after ours.
+      - uses: actions/cache@v6.1.0
+        with:
+          path: made-up-folder
+          key: builds-probe-${{ github.run_id }}-${{ matrix.os }}-${{ matrix.last }}
+      - uses: $/probe/report-action
+      - uses: $/actions/lockdown-runner
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Print the facts and register a made-up secret
+        run: |
+          source probe/common.sh
+          PROBE="report" facts
+          mkdir -p made-up-folder
+          date >made-up-folder/file
+          echo "::add-mask::made-up-value-4711"
+      - name: Last step
+        env:
+          LAST: ${{ matrix.last }}
+        run: '[[ "$LAST" == passes ]]'
+
+  report-log:
+    name: Read the end step's log
+    if: always() && contains(github.event.head_commit.message, '[1]')
+    needs: report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # Reads the logs of the jobs above.
+    steps:
+      - name: Find the report in the finished jobs' logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=50" --jq '.jobs[] | select(.name | startswith("Report step")) | "\(.id) \(.conclusion) \(.name)"' |
+            while read -r id conclusion name; do
+              gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" >log.txt 2>error.txt || gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" >log.txt
+              echo "RESULT|report-log|$name|$conclusion, $(grep -c 'RESULT|report|answer|uid 0' log.txt) answers, unmasked values: $(grep -c 'masked_value|made-up' log.txt)"
+            done
+
+  hash:
+    name: Hashing (${{ matrix.os }})
+    if: contains(github.event.head_commit.message, '[1]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Hash the tracked files of two large public repos on two processors
+        run: |
+          source probe/common.sh
+          PROBE="hash" facts
+          two_cpus
+          for repo in kubernetes/kubernetes torvalds/linux; do
+            git clone -q --depth 1 "https://github.com/$repo.git" "$RUNNER_TEMP/$repo"
+            sudo /usr/bin/python3 -I probe/hash.py "$RUNNER_TEMP/$repo" "$repo"
+          done
+
+  programs:
+    name: Programs (${{ matrix.os }})
+    if: contains(github.event.head_commit.message, '[2]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the recorder
+        run: |
+          source probe/common.sh
+          PROBE="programs" facts
+          start=$(ms)
+          bash probe/recorder-start.sh
+          PROBE="programs" r start_ms "$(($(ms) - start))"
+          sudo journalctl -u probe-programs --no-pager -o cat
+      - uses: $/actions/lockdown-runner
+      - name: Run programs and ask for the report
+        run: bash probe/programs-test.sh
+
+  programs-load:
+    name: Programs under load (${{ matrix.build }}, ${{ matrix.os }})
+    if: contains(github.event.head_commit.message, '[2]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        build: [npm, cargo, make, burst]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        if: matrix.build == 'npm'
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Time the build with and without the recorder
+        env:
+          BUILD: ${{ matrix.build }}
+        run: bash probe/programs-load.sh "$BUILD"
+
+  services:
+    name: Service containers (${{ matrix.os }}, log reader ${{ matrix.reader }})
+    if: contains(github.event.head_commit.message, '[6]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        reader: ["yes", "no"]
+        include:
+          - { os: ubuntu-24.04-arm, reader: "yes" }
+          - { os: ubuntu-26.04-arm, reader: "yes" }
+    services:
+      postgres:
+        image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_PASSWORD: made-up-password
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+      redis:
+        image: redis:8@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep the containers running without Docker
+        env:
+          LOG_READER: ${{ matrix.reader }}
+        run: bash probe/services-setup.sh
+      - uses: $/actions/lockdown-runner
+      - name: Use the containers
+        run: bash probe/services-test.sh

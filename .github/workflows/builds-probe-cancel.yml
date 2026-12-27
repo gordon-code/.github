@@ -1,0 +1,46 @@
+name: Builds probe, cancelled run
+
+# Shows whether the end step still reports when a run is cancelled. Throwaway branch, never merged.
+on:
+  push:
+    branches: [chore/builds-probe]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cancelled:
+    name: Cancelled job (${{ matrix.os }})
+    if: contains(github.event.head_commit.message, '[1]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: $/probe/report-action
+      - uses: $/actions/lockdown-runner
+      - name: Wait for the cancellation
+        run: |
+          echo "::add-mask::made-up-value-4711"
+          sleep 240
+
+  cancel:
+    name: Cancel this run
+    if: contains(github.event.head_commit.message, '[1]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # Cancels its own run.
+    steps:
+      - name: Cancel the run once the other jobs wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 60
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          sleep 120

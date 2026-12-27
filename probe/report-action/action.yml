@@ -1,0 +1,7 @@
+name: Report probe
+description: Starts a root service, and fetches its answer in the end step
+runs:
+  using: node24
+  main: main.js
+  post: post.js
+  post-if: always()
