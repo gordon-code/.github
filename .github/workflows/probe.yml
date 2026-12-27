@@ -1,0 +1,217 @@
+name: Probe
+on:
+  push:
+    branches: [chore/checks-probe]
+permissions:
+  contents: read
+concurrency:
+  group: probe
+  cancel-in-progress: true
+jobs:
+  tampered-lock:
+    name: tampered-lock
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Point actions/cache at another commit
+        run: |
+          sed -i 's/55cc8345863c7cc4c66a329aec7e433d2d1c52a9/3d3c42e5aac5ba805825da76410c181273ba90b1/' .github/workflows/actions.lock
+          ! git diff --exit-code
+      - name: Offline check
+        uses: github/gh-actions-lock@verify/v0.5.1
+        with:
+          args: --verify-local
+      - id: online
+        continue-on-error: true
+        uses: github/gh-actions-lock@verify/v0.5.1
+      - env:
+          ONLINE: ${{ steps.online.outcome }}
+        run: '[[ "$ONLINE" == failure ]]'
+
+  bad-hooks:
+    name: bad-hooks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: echo "rm \$1" | tee -a actions/lockdown-runner/lockdown.sh
+      - id: prek
+        continue-on-error: true
+        uses: j178/prek-action@v3.1.2
+        with:
+          prek-version: latest-known
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - env:
+          PREK: ${{ steps.prek.outcome }}
+        run: '[[ "$PREK" == failure ]]'
+
+  passing:
+    name: passing
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+
+  timing-out:
+    name: timing-out
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: sleep 300
+
+  wrong-failure:
+    name: Wrong failure is refused (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Grant sudo a second way
+        run: echo 'runner ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/second-grant
+
+      - name: Break something else first
+        run: rm /tmp/clr-debug-pipe-*
+
+      - name: Run the action
+        id: lockdown
+        continue-on-error: true
+        uses: $/actions/lockdown-runner
+
+      # The error text can't be read here, so the machine's state has to show the reason.
+      # The action empties the runner's sudo rules in its last check, so if they are empty,
+      # every earlier check passed and only the leftover sudo can have failed it.
+      - name: The action must have failed because sudo still works
+        id: check
+        continue-on-error: true
+        env:
+          OUTCOME: ${{ steps.lockdown.outcome }}
+        run: |
+          [[ "$OUTCOME" == failure ]]
+          sudo -n test -f /etc/sudoers.d/runner
+          sudo -n test ! -s /etc/sudoers.d/runner
+
+      - name: The new check must refuse it, the old one accepted it
+        env:
+          ACTION: ${{ steps.lockdown.outcome }}
+          CHECK: ${{ steps.check.outcome }}
+        run: |
+          echo "action=$ACTION new-check=$CHECK"
+          [[ "$ACTION" == failure && "$CHECK" == failure ]]
+
+  report-1-opens:
+    name: report-1-opens
+    needs: [passing, timing-out]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write # Needed to open, comment on and close the failure issue
+    steps:
+      - name: Open an issue on failure, close it on success
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Test of the failure report (please ignore)
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # A job that times out counts as cancelled.
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          if [[ "$FAILED" == false ]]; then
+            [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
+          elif [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --assignee wgordon17 --body "The lockdown action may stop or fail to protect jobs that use it. A runner image change is the likely cause if nothing changed here. Failed run: $RUN_URL"
+          fi
+
+  report-2-comments:
+    name: report-2-comments
+    needs: [report-1-opens, timing-out]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write # Needed to open, comment on and close the failure issue
+    steps:
+      - name: Open an issue on failure, close it on success
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Test of the failure report (please ignore)
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # A job that times out counts as cancelled.
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          if [[ "$FAILED" == false ]]; then
+            [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
+          elif [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --assignee wgordon17 --body "The lockdown action may stop or fail to protect jobs that use it. A runner image change is the likely cause if nothing changed here. Failed run: $RUN_URL"
+          fi
+
+  report-3-closes:
+    name: report-3-closes
+    needs: [report-2-comments, passing]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write # Needed to open, comment on and close the failure issue
+    steps:
+      - name: Open an issue on failure, close it on success
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Test of the failure report (please ignore)
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # A job that times out counts as cancelled.
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          if [[ "$FAILED" == false ]]; then
+            [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
+          elif [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --assignee wgordon17 --body "The lockdown action may stop or fail to protect jobs that use it. A runner image change is the likely cause if nothing changed here. Failed run: $RUN_URL"
+          fi
+
+  report-4-stays-quiet:
+    name: report-4-stays-quiet
+    needs: [report-3-closes, passing]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write # Needed to open, comment on and close the failure issue
+    steps:
+      - name: Open an issue on failure, close it on success
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Test of the failure report (please ignore)
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # A job that times out counts as cancelled.
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          issue="$(gh issue list --app github-actions --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          if [[ "$FAILED" == false ]]; then
+            [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
+          elif [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --assignee wgordon17 --body "The lockdown action may stop or fail to protect jobs that use it. A runner image change is the likely cause if nothing changed here. Failed run: $RUN_URL"
+          fi
+

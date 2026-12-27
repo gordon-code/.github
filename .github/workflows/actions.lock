@@ -11,6 +11,10 @@ workflows:
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'astral-sh/setup-uv@v10.4.2'
+    '.github/workflows/probe.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'github/gh-actions-lock@verify/v0.5.1'
+        - 'j178/prek-action@v3.1.2'
 dependencies:
     'actions/cache@v6.1.0':
         ref: 'v6.1.0'
