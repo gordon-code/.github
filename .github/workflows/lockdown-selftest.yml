@@ -323,11 +323,11 @@ jobs:
             expected: /usr/bin/truncate is missing
             sabotage: sudo mv /usr/bin/truncate /usr/bin/moved-truncate
           - case: writable root program
-            expected: "could be replaced through: truncate"
-            sabotage: sudo chmod o+w /usr/bin/truncate
+            expected: "could be replaced through: mount"
+            sabotage: sudo chmod o+w /usr/bin/mount
           - case: root program of another user
-            expected: "could be replaced through: truncate"
-            sabotage: sudo chown runner /usr/bin/truncate
+            expected: "could be replaced through: mount"
+            sabotage: sudo chown runner /usr/bin/mount
           - case: writable program folder
             expected: "could be replaced through: sbin"
             sabotage: sudo chmod o+w /usr/sbin
