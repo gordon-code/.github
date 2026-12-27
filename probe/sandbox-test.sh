@@ -11,7 +11,10 @@ can() { if "${@:2}" >/dev/null 2>&1; then r "$1" yes; else r "$1" "no: $("${@:2}
 
 # 1. Reading another process of the same user.
 can "read the marker's environment" bash -c "tr '\0' '\n' </proc/$marker/environ | grep -q BUILDS_PROBE_MARKER"
-can "list the marker's open files" ls "/proc/$marker/fd/"
+can "list the marker's open files by number" ls "/proc/$marker/fd/"
+can "read the marker's open file through /proc" grep -q made-up "/proc/$marker/fd/9"
+can "see where the marker's open file is" readlink "/proc/$marker/fd/9"
+can "read that file directly" grep -q made-up "$HOME/probe-private.txt"
 r "ptrace_scope" "$(</proc/sys/kernel/yama/ptrace_scope) (3 closes process memory for everyone)"
 
 # 2. Writing outside the checkout, and signals.

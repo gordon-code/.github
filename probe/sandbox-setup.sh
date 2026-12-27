@@ -18,6 +18,9 @@ fi
 r setup_ms "$(($(ms) - start))"
 # Lets the kernel log what the sandbox refuses, to find the folders each tool needs.
 sudo /usr/bin/python3 -I audit-on.py
+# The folder for marker files from inside, so that a refusal is not only a missing folder.
+mkdir -p "$HOME/way-out-inside"
 # A process outside the sandbox with a made-up marker in its environment.
-BUILDS_PROBE_MARKER=made-up nohup sleep 3000 >/dev/null 2>&1 &
+echo "made-up" >"$HOME/probe-private.txt"
+BUILDS_PROBE_MARKER=made-up nohup sleep 3000 9<"$HOME/probe-private.txt" >/dev/null 2>&1 &
 echo "$!" >"$GITHUB_WORKSPACE/marker.pid"

@@ -58,7 +58,7 @@ def main():
     for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys/devices/system/cpu", "/sys/fs/cgroup",
                  "/run/systemd/resolve", script, *reads):
         allow(path, READ)
-    for path in ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/ptmx", "/dev/pts", "/dev/shm"):
+    for path in ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/ptmx", "/dev/pts"):
         allow(path, ALL_FS)
     for path in (checkout, private, *writes):
         allow(path, ALL_FS)

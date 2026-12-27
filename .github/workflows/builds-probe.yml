@@ -562,3 +562,133 @@ jobs:
         with:
           key: probe-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
           path: probe/common.sh
+
+  sandbox-tools2:
+    name: npm and Nix in the sandbox (${{ matrix.os }})
+    if: contains(github.event.head_commit.message, '[5c]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - name: Fetch public projects and tools
+        run: |
+          bash probe/tools-prepare.sh
+          # Ubuntu's package lets only one group use the daemon. Other installers let everyone.
+          sudo chmod 0755 /nix/var/nix/daemon-socket
+      - name: Install the wrapper
+        run: bash probe/sandbox-setup.sh
+      - uses: $/actions/lockdown-runner
+      - name: Build outside and inside the sandbox
+        run: bash probe/sandbox-tools2.sh
+
+  aws:
+    name: AWS ${{ matrix.kind }} (${{ matrix.os }}, ${{ matrix.copy }})
+    if: contains(github.event.head_commit.message, '[8]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        kind: [block, sandbox]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8]
+        exclude:
+          - { os: ubuntu-26.04, kind: block }
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Stop here unless this machine is on AWS
+        id: where
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          source probe/common.sh
+          PROBE="aws-$KIND" facts
+          echo "run=$([[ "$(cloud)" == aws ]] && echo "$KIND" || echo nothing)" >>"$GITHUB_OUTPUT"
+      - name: "Blocking: control and setup"
+        if: steps.where.outputs.run == 'block'
+        env:
+          ROOT_TESTS: "yes"
+        run: |
+          bash probe/peer.sh
+          /usr/bin/python3 -I probe/egress_tests.py before
+          bash probe/block-setup.sh
+      - name: "Sandbox: setup"
+        if: steps.where.outputs.run == 'sandbox'
+        run: bash probe/sandbox-setup.sh
+      - uses: $/actions/lockdown-runner
+        if: steps.where.outputs.run != 'nothing'
+      - name: "Blocking: try each way out"
+        if: steps.where.outputs.run == 'block'
+        run: |
+          /usr/bin/python3 -I probe/egress_tests.py after
+          for _ in $(seq 120); do [[ -e /run/builds-probe/root-tests.done ]] && break; sleep 1; done
+          cat /run/builds-probe/root-tests.txt
+          /usr/bin/python3 -I probe/egress_tests.py later
+          sleep 2
+          /usr/bin/python3 -I probe/show.py block
+          grep -E 'counter' /run/builds-probe/nft.txt
+      - name: "Sandbox: outside"
+        if: steps.where.outputs.run == 'sandbox'
+        run: |
+          {
+            echo "PROBE_ACTIONS=$RUNNER_WORKSPACE/../_actions"
+            echo "PROBE_COMMANDS=$(dirname "$GITHUB_ENV")"
+            echo "PROBE_RUNNER=$(dirname "$(ps -o args= -C Runner.Worker | cut -d' ' -f1)")"
+          } | tee -a "$GITHUB_ENV" >probe-paths.txt
+          set -a
+          source ./probe-paths.txt
+          bash probe/sandbox-test.sh outside
+      - name: "Sandbox: inside"
+        if: steps.where.outputs.run == 'sandbox'
+        shell: /usr/local/bin/probe-sandbox {0}
+        run: bash probe/sandbox-test.sh inside
+
+  services-aws:
+    name: AWS service containers (${{ matrix.os }}, ${{ matrix.copy }})
+    if: contains(github.event.head_commit.message, '[8]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8]
+    services:
+      postgres:
+        image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_PASSWORD: made-up-password
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+      redis:
+        image: redis:8@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Stop here unless this machine is on AWS
+        id: where
+        run: |
+          source probe/common.sh
+          PROBE="aws-services" facts
+          echo "cloud=$(cloud)" >>"$GITHUB_OUTPUT"
+      - name: Keep the containers running without Docker
+        if: steps.where.outputs.cloud == 'aws'
+        run: bash probe/services-setup.sh
+      - uses: $/actions/lockdown-runner
+        if: steps.where.outputs.cloud == 'aws'
+      - name: Use the containers
+        if: steps.where.outputs.cloud == 'aws'
+        run: bash probe/services-test.sh
