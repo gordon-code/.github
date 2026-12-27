@@ -216,7 +216,7 @@ jobs:
 
       - name: ROOT_PROGRAMS has every bin and sbin program that the script names by full path
         run: |
-          called="$(grep -oP '/s?bin/\K[\w-]+'actions/lockdown-runner/lockdown.sh | sort -u | xargs)"
+          called="$(grep -oP '/s?bin/\K[\w-]+' actions/lockdown-runner/lockdown.sh | sort -u | xargs)"
           echo "$called"
           [[ "$called" == "$ROOT_PROGRAMS" ]]
 
