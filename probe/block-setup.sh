@@ -9,7 +9,9 @@ PROBE=block
 start=$(ms)
 upstream="$(resolvectl dns | grep -v Global | grep -oE '([0-9]+\.){3}[0-9]+' | head -1)"
 r upstream "$upstream"
-dhcp="$(sudo grep -hoP "SERVER_ADDRESS=\K.*" /run/systemd/netif/leases/* | head -1)"
+# Some machines keep no lease file, so this reads networkd's log.
+dhcp="$(sudo journalctl -b -u systemd-networkd -o cat --no-pager | grep -o 'acquired from [0-9.]*' | tail -1 | cut -d' ' -f3)"
+[[ -n "$dhcp" ]]
 r dhcp_server "$dhcp"
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin probe-filter
 uid="$(id -u probe-filter)"
