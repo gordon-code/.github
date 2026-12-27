@@ -233,13 +233,14 @@ jobs:
           EOF
           sudo chmod 0755 /usr/sbin/sysctl
 
-      # Each one only writes a marker file with its own name.
+      # Each one only writes a marker file with its own name. System services search /usr/local/bin
+      # too, so it does that only when it runs in the job's control group.
       - name: Put stand-in programs in /usr/local/bin
         run: |
           mkdir "$RUNNER_TEMP/ran"
           tee "$RUNNER_TEMP/stand-in" <<EOF
           #!/usr/bin/bash
-          echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
+          [[ "\$(</proc/self/cgroup)" != "$(</proc/self/cgroup)" ]] || echo "Ran as user \$EUID" > "$RUNNER_TEMP/ran/\${0##*/}"
           EOF
           for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
             install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
@@ -256,6 +257,12 @@ jobs:
           done
           /usr/bin/rm "$RUNNER_TEMP"/ran/*
 
+      - name: "Control: a system service that runs a stand-in leaves no marker"
+        shell: /usr/bin/bash -e {0}
+        run: |
+          /usr/bin/sudo /usr/bin/systemd-run --wait /usr/local/bin/uname
+          [[ -z "$(/usr/bin/ls "$RUNNER_TEMP/ran")" ]]
+
       # Bash first runs the file in BASH_ENV, unless it was told to ignore the environment.
       - name: "Control: bash runs the stand-in from its environment"
         shell: /usr/bin/bash -e {0}
@@ -269,15 +276,14 @@ jobs:
         env:
           BASH_ENV: ${{ runner.temp }}/stand-in
 
-      # System services search /usr/local/bin too, so one of them could also have run a stand-in.
-      - name: None of them ran during the lockdown
+      - name: The lockdown ran none of them
         if: success() || failure()
         shell: /usr/bin/bash -e {0}
         run: |
           ran="$(/usr/bin/ls "$RUNNER_TEMP/ran")"
           if [[ -n "$ran" ]]; then
             /usr/bin/grep -r . "$RUNNER_TEMP/ran"
-            echo "::error::stand-in programs ran during the lockdown: ${ran//$'\n'/ }"
+            echo "::error::the lockdown ran stand-in programs: ${ran//$'\n'/ }"
             exit 1
           fi
 
