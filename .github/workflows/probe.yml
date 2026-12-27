@@ -215,6 +215,10 @@ jobs:
           - missing pipes
           - leftover sudo
           - unlisted sudo
+        # sudo-rs on 26.04 has no setting that hides the rules.
+        exclude:
+          - os: ubuntu-26.04
+            case: unlisted sudo
         include:
           - case: no sudo at start
             expected: passwordless sudo is needed
@@ -316,28 +320,57 @@ jobs:
         if: matrix.after
         run: ${{ matrix.after }}
 
-  services:
+  queued-connection:
+    name: Catches queued diagnostics connection (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-    services:
-      redis:
-        image: redis:7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: pgrep -x redis-server
-      - uses: ./actions/lockdown-runner
-      - run: if pgrep -x redis-server; then echo "RESULT container still runs"; else echo "RESULT container stopped"; fi
+        with:
+          persist-credentials: false
 
-  slim:
-    runs-on: ubuntu-slim
+      # A paused runner can't accept the connection, so it waits in the queue.
+      - name: The lockdown must fail while a connection is waiting
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          trap 'kill -CONT "$worker"' EXIT
+          kill -STOP "$worker"
+          status=0
+          python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket &> "$RUNNER_TEMP/output" <<'EOF' || status=$?
+          import socket, subprocess, sys
+          connection = socket.socket(socket.AF_UNIX)
+          connection.connect(sys.argv[1])
+          sys.exit(subprocess.run(["actions/lockdown-runner/lockdown.sh"]).returncode)
+          EOF
+          kill -CONT "$worker"
+          output="$(<"$RUNNER_TEMP/output")"
+          echo "${output//::error/error}"
+          if [[ "$status" == 0 ]]; then
+            echo "::error::the lockdown passed with a connection waiting"
+            exit 1
+          fi
+          grep -qF "a process is already connected" <<<"$output"
+
+  old-connection:
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: lock
-        continue-on-error: true
-        uses: ./actions/lockdown-runner
-      - run: echo "RESULT slim ${{ steps.lock.outcome }}"
+        with:
+          ref: 73bd8f891f6e9c5f44ad2386a9893bda1411ce8b
+      - run: |
+          python3 - <<'PY'
+          import socket, subprocess
+          s = socket.socket(socket.AF_UNIX); s.connect("/run/docker.sock"); s.settimeout(5)
+          subprocess.run(["actions/lockdown-runner/lockdown.sh"], check=True)
+          s.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+          print("RESULT old action, connection opened before:", s.recv(100).split(b"\r\n")[0], flush=True)
+          PY
