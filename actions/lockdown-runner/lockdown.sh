@@ -86,4 +86,4 @@ done
 rules="$(sudo env LC_ALL=C bash -c 'truncate -s 0 /etc/sudoers.d/runner; sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
 [[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, writable system folders and sudo are closed."
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to /usr and /opt, and sudo are closed."
