@@ -602,7 +602,8 @@ jobs:
         kind: [block, sandbox]
         copy: [1, 2, 3, 4, 5, 6, 7, 8]
         exclude:
-          - { os: ubuntu-26.04, kind: block }
+          - { os: ubuntu-24.04, kind: block }
+          - { os: ubuntu-24.04, kind: sandbox }
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -614,7 +615,11 @@ jobs:
         run: |
           source probe/common.sh
           PROBE="aws-$KIND" facts
-          echo "run=$([[ "$(cloud)" == aws ]] && echo "$KIND" || echo nothing)" >>"$GITHUB_OUTPUT"
+          # Blocking on 26.04 has been seen on AWS, but not beside GitHub's own local services.
+          run=nothing
+          [[ "$KIND" != sandbox || "$(cloud)" != aws ]] || run=sandbox
+          [[ "$KIND" != block || "$(systemctl is-active egress-dns-resolver)" != active ]] || run=block
+          echo "run=$run" >>"$GITHUB_OUTPUT"
       - name: "Blocking: control and setup"
         if: steps.where.outputs.run == 'block'
         env:
@@ -656,7 +661,7 @@ jobs:
 
   services-aws:
     name: AWS service containers (${{ matrix.os }}, ${{ matrix.copy }})
-    if: contains(github.event.head_commit.message, '[8]')
+    if: contains(github.event.head_commit.message, '[8s]')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
