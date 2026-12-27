@@ -58,7 +58,7 @@ It then checks each change and fails the job if one is missing. A change to the 
 
 Steps after it can't use `sudo`, Docker, `gdb`, `strace` or core dumps. Do that work before it, or in another job.
 
-Don't use it in a job with `container:` or `services:`, because the runner itself needs Docker to clean those up.
+Jobs with `services:` still pass, but the runner logs warnings because it can't remove the containers at the end. The action does not support jobs with `container:`.
 
 ### Remove it
 

@@ -87,12 +87,19 @@ jobs:
           echo "A crashed process left a dump this user can read"
           sudo rm /var/lib/systemd/coredump/core.*
 
+      # sudo is gone after the lockdown, so a root process started now makes the later attempt.
+      - name: Leave a root process that tries the runner's memory later
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo systemd-run bash -c "
+            until [[ -e '$RUNNER_TEMP/try' ]]; do sleep 0.1; done
+            if : < /proc/$worker/mem; then echo open; else echo closed; fi > '$RUNNER_TEMP/memory'"
+
       - name: Run the action
         uses: ./actions/lockdown-runner
 
       - name: Everything is closed after it
         run: |
-          worker="$(pgrep -x Runner.Worker)"
           must_fail() {
             if "$@"; then
               echo "::error::this should have failed: $*"
@@ -101,13 +108,15 @@ jobs:
           }
           must_fail sudo -n true
           must_fail docker version
-          must_fail bash -c ": < /proc/$worker/mem"
+          touch "$RUNNER_TEMP/try"
+          timeout 10 bash -c 'until [[ -s "$RUNNER_TEMP/memory" ]]; do sleep 0.1; done'
+          grep -x closed "$RUNNER_TEMP/memory"
           must_fail compgen -G '/tmp/dotnet-diagnostic-*'
           must_fail compgen -G '/tmp/clr-debug-pipe-*'
 
           sleep 60 &
           kill -ABRT $!
-          sleep 5
+          sleep 10
           must_fail grep . <(find /var/lib/systemd/coredump -name 'core.*')
 
       - name: uv still works
@@ -178,6 +187,7 @@ jobs:
             sabotage: |
               echo 1 > "$RUNNER_TEMP/stand-in"
               sudo mount --bind "$RUNNER_TEMP/stand-in" /proc/sys/kernel/yama/ptrace_scope
+          # sysctl exits 0 when the write is refused, so only reading the setting back catches this.
           - case: core dumps
             expected: core dumps are still on
             sabotage: |
