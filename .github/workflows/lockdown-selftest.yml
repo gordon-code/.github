@@ -344,6 +344,7 @@ jobs:
           - broken permission check
           - program folder with an ACL
           - unlisted root program
+          - root program without as_root
           - no sudo at start
           - open memory
           - broken memory probe
@@ -388,6 +389,9 @@ jobs:
           - case: unlisted root program
             expected: /usr/sbin/sysctl is not on the list
             sabotage: sed -i 's| /usr/sbin/sysctl$||' actions/lockdown-runner/lockdown.sh
+          - case: root program without as_root
+            expected: use as_root instead of sudo
+            sabotage: sed -i 's|as_root /usr/sbin/sysctl|sudo sysctl|' actions/lockdown-runner/lockdown.sh
           - case: no sudo at start
             expected: passwordless sudo is needed
             sabotage: sudo truncate -s 0 /etc/sudoers.d/runner
