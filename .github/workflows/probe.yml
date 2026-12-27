@@ -1,65 +1,320 @@
-name: Runner probe
+name: Lockdown self-test
+
 on:
   push:
     branches: [chore/runner-probe]
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# These jobs only try to open process memory. They never read or print it.
 jobs:
-  probe:
-    name: ${{ matrix.mode }} ${{ matrix.os }}
+  latch:
+    name: Memory latch (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        mode: [removed, closed]
     steps:
-      - name: Apply
-        env:
-          MODE: ${{ matrix.mode }}
+      - name: "Control: root can open the runner's memory"
         run: |
-          set +e
-          stat -c '%A %U %n' /tmp /home/runner /usr/share /opt /usr/share/dbus-1/system-services
-          sysctl kernel.perf_event_paranoid fs.protected_fifos
-          w=$(pgrep -x Runner.Worker); exe=$(readlink /proc/$w/exe); d=$(dirname "$exe")
-          while [[ "$d" != / ]]; do stat -c '%A %U %n' "$d"; d=$(dirname "$d"); done
-          stat -c '%A %U %n' "$(dirname "$exe")"/Runner.Worker.dll "$(dirname "$exe")"/libcoreclr.so
-          ls /tmp/clr-debug-pipe-$w-* | tee "$RUNNER_TEMP/names"
-          if [[ $MODE == removed ]]; then sudo rm /tmp/clr-debug-pipe-*; else sudo chown root:root /tmp/clr-debug-pipe-*; sudo chmod 0000 /tmp/clr-debug-pipe-*; fi
-          sudo truncate -s 0 /etc/sudoers.d/runner
-          sudo -n -l; echo "list with no rule rc=$?"
-      - name: Try to get the worker to open a recreated pipe
+          worker="$(pgrep -x Runner.Worker)"
+          sudo bash -c ": < /proc/$worker/mem"
+          echo "Opened the memory of Runner.Worker, as expected before the lockdown."
+
+      - name: Set ptrace_scope to 3 and keep sudo
+        run: sudo sysctl -w kernel.yama.ptrace_scope=3
+
+      - name: Root can no longer open it or undo the setting
         run: |
-          set +e
-          w=$(pgrep -x Runner.Worker)
-          while read -r f; do rm -f "$f"; mkfifo -m 600 "$f"; done < "$RUNNER_TEMP/names"
-          ls -la /tmp/clr-debug-pipe-$w-*
-          (kill -STOP "$w"; sleep 1; kill -CONT "$w")
-          python3 - "$(grep -e '-in$' "$RUNNER_TEMP/names")" <<'PY'
-          import os, sys, time
-          for _ in range(50):
-              try:
-                  os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK))
-                  print("RESULT: the worker has the recreated pipe open")
-                  break
-              except OSError as e:
-                  last = e
-                  time.sleep(0.1)
-          else:
-              print("RESULT: not reachable:", last)
-          PY
-      - run: echo "job still works"
-  partial-sudo:
+          worker="$(pgrep -x Runner.Worker)"
+          sudo -n true
+          if sudo bash -c ": < /proc/$worker/mem"; then
+            echo "::error::root can still open the runner's memory"
+            exit 1
+          fi
+          if sudo sysctl -w kernel.yama.ptrace_scope=1; then
+            echo "::error::root could undo ptrace_scope"
+            exit 1
+          fi
+          [[ "$(</proc/sys/kernel/yama/ptrace_scope)" == 3 ]]
+
+  action:
+    name: Action (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
     steps:
-      - run: |
-          echo 'runner ALL=(ALL) NOPASSWD: /usr/bin/apt' | sudo tee /etc/sudoers.d/partial
-          sudo truncate -s 0 /etc/sudoers.d/runner
-          set +e
-          sudo -n true; echo "true rc=$?"
-          sudo -n -l; echo "list rc=$?"
-          exit 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: "Control: everything is open before the lockdown"
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo bash -c ": < /proc/$worker/mem"
+          docker version --format 'Docker server {{.Server.Version}}'
+          python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket <<'EOF'
+          import socket, sys
+          socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+          print("Connected to the runner's .NET diagnostics socket")
+          EOF
+          compgen -G "/tmp/clr-debug-pipe-$worker-*"
+
+          sleep 60 &
+          kill -ABRT $!
+          for dir in /var/lib/systemd/coredump /var/crash; do
+            for _ in {1..20}; do
+              dump="$(find "$dir" -type f -readable)"
+              [[ -z "$dump" ]] || break
+              sleep 0.5
+            done
+            [[ -n "$dump" ]]
+          done
+          echo "A crashed process left dumps this user can read"
+          sudo find /var/lib/systemd/coredump /var/crash -type f -delete
+
+      - name: Open other ways into Docker
+        run: |
+          sudo systemd-run --socket-property=ListenStream=/run/second-docker.sock \
+            --socket-property=SocketMode=0666 \
+            /usr/lib/systemd/systemd-socket-proxyd /run/docker.sock
+          docker -H unix:///run/second-docker.sock version --format '{{.Server.Version}}'
+
+          python3 - "$RUNNER_TEMP/connection" &> "$RUNNER_TEMP/connection.log" <<'EOF' &
+          import pathlib, socket, sys
+          state = pathlib.Path(sys.argv[1])
+          docker = socket.socket(socket.AF_UNIX)
+          docker.connect("/run/docker.sock")
+          docker.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+          assert b"200 OK" in docker.recv(4096)
+          state.write_text("open\n")
+          while docker.recv(4096):
+              pass
+          state.write_text("closed\n")
+          EOF
+          timeout 10 bash -c 'until grep -qsx open "$RUNNER_TEMP/connection"; do sleep 0.1; done'
+
+      # sudo is gone after the lockdown, so a root process started now makes the later attempt.
+      - name: Leave a root process that tries the runner's memory later
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo systemd-run bash -c "
+            until [[ -e '$RUNNER_TEMP/try' ]]; do sleep 0.1; done
+            export LC_ALL=C
+            { : < /proc/$worker/mem && echo open; } > '$RUNNER_TEMP/memory' 2>&1"
+
+      - name: Run the action
+        uses: ./actions/lockdown-runner
+
+      - name: Everything is closed after it
+        run: |
+          must_fail() {
+            if "$@"; then
+              echo "::error::this should have failed: $*"
+              exit 1
+            fi
+          }
+          must_fail sudo -n true
+          must_fail docker version
+          must_fail docker -H unix:///run/second-docker.sock version
+          must_fail systemctl --no-ask-password start docker
+          timeout 10 bash -c 'until grep -qx closed "$RUNNER_TEMP/connection"; do sleep 0.1; done'
+          touch "$RUNNER_TEMP/try"
+          timeout 10 bash -c 'until [[ -s "$RUNNER_TEMP/memory" ]]; do sleep 0.1; done'
+          grep "/mem: Permission denied" "$RUNNER_TEMP/memory"
+          for file in /tmp/dotnet-diagnostic-* /tmp/clr-debug-pipe-*; do
+            must_fail test -r "$file"
+            must_fail test -w "$file"
+            must_fail rm -f "$file"
+          done
+
+          sleep 60 &
+          kill -ABRT $!
+          sleep 10
+          dumps="$(find /var/lib/systemd/coredump /var/crash -type f)"
+          [[ -z "$dumps" ]]
+
+      - name: uv still works
+        run: uv run --no-project --with packaging==25.0 python -c 'import packaging'
+
+      - name: npm still works
+        run: npm install --prefix "$RUNNER_TEMP/npm" --ignore-scripts --no-audit --no-fund semver@7.7.2
+
+      - name: Write a file to cache
+        run: mkdir cached && touch cached/file
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cached
+          key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Delete it
+        run: rm -r cached
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cached
+          key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+  action-fails:
+    name: Action fails the step (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Grant sudo a second way
+        run: echo 'runner ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/second-grant
+
+      - name: Run the action
+        id: lockdown
+        continue-on-error: true
+        uses: ./actions/lockdown-runner
+
+      - name: The action must have failed
+        env:
+          OUTCOME: ${{ steps.lockdown.outcome }}
+        run: '[[ "$OUTCOME" == failure ]]'
+
+  missing-protection:
+    name: Catches ${{ matrix.case }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        case:
+          - no sudo at start
+          - open memory
+          - broken memory probe
+          - core dumps
+          - second Docker daemon
+          - diagnostics outside tmp
+          - open diagnostics connection
+          - moved diagnostics socket
+          - diagnostics symlink
+          - missing pipes
+          - leftover sudo
+          - unlisted sudo
+        include:
+          - case: no sudo at start
+            expected: passwordless sudo is needed
+            sabotage: sudo truncate -s 0 /etc/sudoers.d/runner
+          # The write lands in a stand-in file, so the setting reads 3 but nothing is blocked.
+          - case: open memory
+            expected: process memory is still readable
+            sabotage: |
+              echo 1 > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind "$RUNNER_TEMP/stand-in" /proc/sys/kernel/yama/ptrace_scope
+          # Memory stays open as above, but root can't run the program that checks it.
+          - case: broken memory probe
+            expected: could not open the runner's memory before the lockdown
+            sabotage: |
+              echo 1 > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind "$RUNNER_TEMP/stand-in" /proc/sys/kernel/yama/ptrace_scope
+              echo 'runner ALL=(ALL) NOPASSWD:ALL, !/usr/bin/bash, !/usr/bin/env' | sudo tee /etc/sudoers.d/runner
+          # sysctl exits 0 when the write is refused, so only reading the setting back catches this.
+          - case: core dumps
+            expected: core dumps are still on
+            sabotage: |
+              echo core > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind -o ro "$RUNNER_TEMP/stand-in" /proc/sys/kernel/core_pattern
+          - case: second Docker daemon
+            expected: a container daemon is still running
+            sabotage: |
+              sudo systemd-run dockerd --host unix:///run/second-docker.sock --group docker \
+                --containerd /run/containerd/containerd.sock --bridge none --iptables=false --ip6tables=false \
+                --data-root /var/lib/second-docker --exec-root /run/second-docker --pidfile /run/second-docker.pid
+              timeout 30 bash -c 'until docker -H unix:///run/second-docker.sock version; do sleep 0.5; done'
+          - case: diagnostics outside tmp
+            expected: a .NET diagnostics socket is outside /tmp
+            sabotage: |
+              mkdir "$RUNNER_TEMP/a b"
+              python3 - "$RUNNER_TEMP/a b/dotnet-diagnostic-1-1-socket" <<'EOF' &
+              import signal, socket, sys
+              listener = socket.socket(socket.AF_UNIX)
+              listener.bind(sys.argv[1])
+              listener.listen()
+              signal.pause()
+              EOF
+              until [[ -S "$RUNNER_TEMP/a b/dotnet-diagnostic-1-1-socket" ]]; do sleep 0.1; done
+          - case: open diagnostics connection
+            expected: a process is already connected
+            sabotage: |
+              worker="$(pgrep -x Runner.Worker)"
+              python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket "$RUNNER_TEMP/connected" <<'EOF' &
+              import pathlib, signal, socket, sys
+              connection = socket.socket(socket.AF_UNIX)
+              connection.connect(sys.argv[1])
+              pathlib.Path(sys.argv[2]).touch()
+              signal.pause()
+              EOF
+              timeout 10 bash -c 'until [[ -e "$RUNNER_TEMP/connected" ]]; do sleep 0.1; done'
+          - case: moved diagnostics socket
+            expected: diagnostics files are not in /tmp
+            sabotage: mv /tmp/dotnet-diagnostic-"$(pgrep -x Runner.Worker)"-*-socket "$RUNNER_TEMP/moved"
+          - case: diagnostics symlink
+            expected: is not a socket or pipe
+            sabotage: |
+              install -m 0644 /dev/null "$RUNNER_TEMP/target"
+              ln -s "$RUNNER_TEMP/target" /tmp/dotnet-diagnostic-link
+            after: |
+              stat -c '%U %a' "$RUNNER_TEMP/target"
+              [[ "$(stat -c '%U %a' "$RUNNER_TEMP/target")" == "runner 644" ]]
+          - case: missing pipes
+            expected: diagnostics files are not in /tmp
+            sabotage: rm /tmp/clr-debug-pipe-*
+          - case: leftover sudo
+            expected: sudo still works
+            sabotage: echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee /etc/sudoers.d/second-grant
+          # The rule works without a password, but listing the rules needs one.
+          - case: unlisted sudo
+            expected: sudo still works
+            sabotage: |
+              echo 'Defaults listpw=always' | sudo tee /etc/sudoers.d/second-grant
+              echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee -a /etc/sudoers.d/second-grant
+            after: sudo -n /usr/bin/apt --version
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Break one protection
+        run: ${{ matrix.sabotage }}
+
+      - name: The lockdown must fail for that reason
+        env:
+          EXPECTED: ${{ matrix.expected }}
+        run: |
+          if output="$(actions/lockdown-runner/lockdown.sh 2>&1)"; then
+            echo "::error::the lockdown passed with a protection missing"
+            exit 1
+          fi
+          echo "${output//::error/error}"
+          grep -qF "$EXPECTED" <<<"$output"
+
+      - name: Check what the failed lockdown left behind
+        if: matrix.after
+        run: ${{ matrix.after }}

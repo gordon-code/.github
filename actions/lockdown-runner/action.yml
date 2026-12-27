@@ -1,0 +1,8 @@
+name: Lock down runner
+description: Blocks memory reads of other processes and removes sudo and Docker for the rest of the job
+runs:
+  using: composite
+  steps:
+    - name: Lock down runner
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/lockdown.sh"'
