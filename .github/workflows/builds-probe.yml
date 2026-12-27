@@ -1,0 +1,34 @@
+name: Builds probe
+
+# Tests of designs on real runners. Throwaway branch, never merged.
+on:
+  push:
+    branches: [chore/builds-probe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  recon:
+    name: Recon (${{ matrix.os }}, ${{ matrix.copy }})
+    if: contains(github.event.head_commit.message, '[recon]')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        copy: [1, 2, 3, 4]
+        include:
+          - { os: ubuntu-24.04-arm, copy: 1 }
+          - { os: ubuntu-26.04-arm, copy: 1 }
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the state of the machine
+        run: bash probe/recon.sh
