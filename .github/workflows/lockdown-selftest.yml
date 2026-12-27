@@ -277,7 +277,7 @@ jobs:
           ran="$(/usr/bin/ls "$RUNNER_TEMP/ran")"
           if [[ -n "$ran" ]]; then
             /usr/bin/grep -r . "$RUNNER_TEMP/ran"
-            echo "::error::stand-in programs ran during the lockdown:${ran//$'\n'/ }"
+            echo "::error::stand-in programs ran during the lockdown: ${ran//$'\n'/ }"
             exit 1
           fi
 
@@ -325,7 +325,8 @@ jobs:
           - missing root program
           - root program that is not executable
           - writable root program
-          - root program of another user
+          - root program and link of another user
+          - broken permission check
           - program folder with an ACL
           - unlisted root program
           - no sudo at start
@@ -357,9 +358,14 @@ jobs:
           - case: writable root program
             expected: "not writable by a group or everyone: /usr/bin/mount (mount)"
             sabotage: sudo chmod o+w /usr/bin/mount
-          - case: root program of another user
-            expected: "not writable by a group or everyone: /usr/bin/mount (mount)"
-            sabotage: sudo chown runner /usr/bin/mount
+          - case: root program and link of another user
+            expected: "not writable by a group or everyone: /bin/false (bin), /usr/bin/mount (mount)"
+            sabotage: |
+              sudo chown --no-dereference runner /bin
+              sudo chown runner /usr/bin/mount
+          - case: broken permission check
+            expected: could not check who can change the programs
+            sabotage: sudo ln -sf false /usr/bin/namei
           - case: program folder with an ACL
             expected: "not writable by a group or everyone: /usr/sbin/sysctl (sbin)"
             sabotage: sudo setfacl -m u:runner:rwx /usr/sbin
