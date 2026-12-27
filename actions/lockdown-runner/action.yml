@@ -1,5 +1,5 @@
 name: Lock down runner
-description: Blocks memory reads of other processes, makes /usr and /opt read-only, and removes sudo and Docker for the rest of the job
+description: Blocks memory reads of other processes, makes /usr, /opt and /var/lib/gems read-only, and removes sudo and Docker for the rest of the job
 runs:
   using: composite
   steps:
