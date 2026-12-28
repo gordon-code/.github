@@ -15,8 +15,9 @@ fail() {
 # So everything that runs as root has a full path and is listed here.
 # The kernel runs /bin/false, for each crash.
 root_programs=(
-  /bin/false /usr/bin/bash /usr/bin/chmod /usr/bin/chown /usr/bin/env /usr/bin/find /usr/bin/mount
-  /usr/bin/sudo /usr/bin/systemctl /usr/bin/true /usr/bin/truncate /usr/sbin/sysctl
+  /bin/false /usr/bin/bash /usr/bin/chattr /usr/bin/chmod /usr/bin/chown /usr/bin/env
+  /usr/bin/find /usr/bin/mount /usr/bin/sudo /usr/bin/systemctl /usr/bin/true
+  /usr/bin/truncate /usr/sbin/sysctl
 )
 for program in "${root_programs[@]}"; do
   [[ -f "$program" && -x "$program" ]] || fail "$program is missing or not executable"
@@ -112,29 +113,40 @@ program="$(readlink "/proc/$worker/exe")" || fail "could not find the runner's f
 [[ "$program" =~ ^(/home/[^/]+/[^/]+)/(.+/)?bin/Runner\.Worker$ ]] || fail "the runner is in an unexpected folder: $program"
 top="${BASH_REMATCH[1]}"
 runner="${program%/bin/*}"
+[[ "$(readlink "/proc/$listener/exe")" == "${program%Worker}Listener" ]] || fail "Runner.Listener is not in the same folder as Runner.Worker"
+[[ "$RUNNER_TEMP" != "$top"/* ]] || fail "the job's work folder is inside the runner's folder"
 trees=("$top")
-# The runner's Node.js programs. On some images this is a link to /opt, which gets read-only below.
+pinned=("$top")
+# The runner's Node.js programs. On some images this is a link to a folder in /opt.
 externals="$(readlink -f "$runner/externals")" || fail "could not find the runner's Node.js programs"
-case "$externals" in
-  "$top"/*) ;;
-  /opt/*) trees+=("$externals") ;;
-  *) fail "the runner's Node.js programs are in an unexpected folder: $externals" ;;
-esac
-# The user owns the folder above the top folder, so they could rename the top folder and
-# put another one in its place. A folder with a mount on it can't be renamed.
-as_root /usr/bin/mount --bind "$top" "$top" || fail "could not keep $top in place"
-mountpoint -q "$top" || fail "$top can still be moved"
+if [[ "$externals" =~ ^/opt/[^/]+/[^/]+$ ]]; then
+  trees+=("$externals")
+  pinned+=("${externals%/*}")
+elif [[ "$externals" != "$top"/* ]]; then
+  fail "the runner's Node.js programs are in an unexpected folder: $externals"
+fi
+not_logs=(-path "$runner/_diag" -prune -o)
+as_root /usr/bin/find "${trees[@]}" "${not_logs[@]}" -exec /usr/bin/chown -h root:root {} + || fail "could not take over the runner's files"
+as_root /usr/bin/find "${trees[@]}" "${not_logs[@]}" ! -type l -exec /usr/bin/chmod go-w {} + || fail "could not close the runner's files"
+# The user can still write to the folders above these, so they could rename one and put
+# another in its place. Nobody can rename an immutable folder, or anything directly in it.
+as_root /usr/bin/chattr +i "${pinned[@]}" || fail "could not keep the runner's folder in place"
+lsattr -d "${pinned[@]}" | awk -v folders="${#pinned[@]}" '$1 ~ /i/ { held++ } END { exit held != folders }' || fail "the runner's folder can still be moved"
 [[ ! -O /home && ! -w /home ]] || fail "/home can still be changed"
-files=("${trees[@]}" -path "$runner/_diag" -prune -o)
-as_root /usr/bin/find "${files[@]}" -exec /usr/bin/chown -h root:root {} + || fail "could not take over the runner's files"
-as_root /usr/bin/find "${files[@]}" ! -type l -exec /usr/bin/chmod go-w {} + || fail "could not close the runner's files"
 # The same rule as for the programs above, for every file and folder.
-changeable="$(find "${files[@]}" -printf '%M %u %p\n' | awk -v program="$program" '
+changeable="$(find "${trees[@]}" "${not_logs[@]}" -printf '%M %u %p\n' | awk -v program="$program" '
   $3 == program { listed = 1 }
   $2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/) { print $3 }
   END { exit !listed }
 ')" || fail "could not check who can change the runner's files"
 [[ -z "$changeable" ]] || fail "the runner's files can still be changed: ${changeable%%$'\n'*}"
+# Files behind links are only safe in the folders that root took over.
+outside="$(find "$runner" "$externals" "${not_logs[@]}" -type l -exec readlink -m {} + |
+  awk -v top="$top/" -v externals="$externals/" -v logs="$runner/_diag/" '
+    { target = $0 "/" }
+    index(target, logs) == 1 || (index(target, top) != 1 && index(target, externals) != 1)
+')" || fail "could not check the links in the runner's folder"
+[[ -z "$outside" ]] || fail "the runner's folder has links to other places: ${outside%%$'\n'*}"
 
 # The images let everyone write to hundreds of thousands of files in /usr and /opt,
 # and to a few in /var/lib/gems.
@@ -148,11 +160,6 @@ for dir in "${folders[@]}"; do
   options="$(awk -v dir="$dir" '$5 == dir { options = $6 } END { print options }' /proc/self/mountinfo)"
   [[ ",$options," == *,ro,* ]] || fail "$dir is still writable"
 done
-
-# The runner's folder could have links to files elsewhere, so this check follows links.
-# It leaves out links without a target, and other runner versions, which the job doesn't use.
-changeable="$(find -L "$runner" -path "$runner/_diag" -prune -o \( -writable -o ! -user root \) -print)" || fail "could not check the links in the runner's folder"
-[[ -z "$changeable" ]] || fail "the runner's folder leads to files that can still be changed: ${changeable%%$'\n'*}"
 
 # Root lists the user's rules, because a failed listing by the user proves nothing.
 # shellcheck disable=SC2016 # bash -c expands it
