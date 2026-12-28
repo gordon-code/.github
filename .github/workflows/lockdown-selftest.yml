@@ -545,17 +545,10 @@ jobs:
               echo /srv/runner/bin/Runner.Worker
               EOF
               sudo chmod 0755 /usr/bin/readlink
-          # The same, only for Runner.Listener.
+          # The script looks at another program instead of Runner.Listener.
           - case: listener in another folder
             expected: Runner.Listener is not in the same folder as Runner.Worker
-            sabotage: |
-              sudo mv /usr/bin/readlink /usr/bin/real-readlink
-              sudo tee /usr/bin/readlink <<EOF
-              #!/usr/bin/bash
-              [[ "\$1" != /proc/$(pgrep -x Runner.Listener)/exe ]] || exec echo /srv/runner/bin/Runner.Listener
-              exec /usr/bin/real-readlink "\$@"
-              EOF
-              sudo chmod 0755 /usr/bin/readlink
+            sabotage: sed -i 's|/proc/$listener/exe|/proc/self/exe|' actions/lockdown-runner/lockdown.sh
           - case: work folder in the runner's folder
             expected: "the job's work folder is inside the runner's folder"
             sabotage: |
