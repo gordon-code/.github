@@ -328,9 +328,9 @@ jobs:
           # mount-only checks nothing itself, so that only the steps after it can fail
           case "$VARIANT" in
             no-protection)
-              sed -i "/^# The job's user owns/,/^\[\[ -z .*runner's files can/d" "$script" ;;
+              sed -i "/^# The job's user owns/,/^\[\[ -z .*runner's files can/d; /^# The runner's folders could/,/^\[\[ -z .*folders lead/d" "$script" ;;
             mount-only)
-              sed -i "/^as_root \/usr\/bin\/find/d; /^# The same rule as for the programs above/,/^\[\[ -z .*runner's files can/d; s/mount --bind \"\$top\"/mount --bind -o ro \"\$top\"/" "$script"
+              sed -i "/^as_root \/usr\/bin\/find/d; /^# The same rule as for the programs above/,/^\[\[ -z .*runner's files can/d; /^# The runner's folders could/,/^\[\[ -z .*folders lead/d; s/mount --bind \"\$top\"/mount --bind -o ro \"\$top\"/" "$script"
               sed -i '/^mountpoint/a as_root /usr/bin/mount --bind "$runner/_diag" "$runner/_diag"\nas_root /usr/bin/mount -o remount,bind,rw "$runner/_diag"' "$script" ;;
             owner-only)
               sed -i '/^as_root .*mount --bind "$top"/d; /^mountpoint/d' "$script" ;;
@@ -593,6 +593,7 @@ jobs:
           - writable /home
           - runner in another folder
           - Node.js programs in another folder
+          - link to a writable folder
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -752,6 +753,11 @@ jobs:
               cp -r "$externals/" "$RUNNER_TEMP/externals"
               mv "$externals" "$externals-moved"
               ln -s "$RUNNER_TEMP/externals" "$externals"
+          - case: link to a writable folder
+            expected: "the runner's folders lead to files that can still be changed: /"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              ln -s "$RUNNER_TEMP" "${program%/bin/*}/externals/outside"
           # This mount command reports success but skips the folder named in the case.
           - case: writable /usr
             expected: /usr is still writable

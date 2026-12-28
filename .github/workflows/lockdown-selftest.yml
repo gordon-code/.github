@@ -395,6 +395,7 @@ jobs:
           - writable /home
           - runner in another folder
           - Node.js programs in another folder
+          - link to a writable folder
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -523,7 +524,7 @@ jobs:
             sabotage: sudo ln -sf true /usr/bin/find
           # This mount command reports success but skips the runner's folder.
           - case: runner folder that can be moved
-            expected: actions-runner can still be moved
+            expected: can still be moved
             sabotage: |
               sudo mv /usr/bin/mount /usr/bin/real-mount
               sudo tee /usr/bin/mount <<'EOF'
@@ -552,6 +553,11 @@ jobs:
               cp -r "$externals/" "$RUNNER_TEMP/externals"
               mv "$externals" "$externals-moved"
               ln -s "$RUNNER_TEMP/externals" "$externals"
+          - case: link to a writable folder
+            expected: "the runner's folders lead to files that can still be changed: /"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              ln -s "$RUNNER_TEMP" "${program%/bin/*}/externals/outside"
           # This mount command reports success but skips the folder named in the case.
           - case: writable /usr
             expected: /usr is still writable

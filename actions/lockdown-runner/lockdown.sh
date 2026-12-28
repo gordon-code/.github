@@ -149,6 +149,10 @@ for dir in "${folders[@]}"; do
   [[ ",$options," == *,ro,* ]] || fail "$dir is still writable"
 done
 
+# The runner's folders could have links to files elsewhere, so this check follows links.
+changeable="$(find -L "${files[@]}" -writable -print)" || fail "could not check the links in the runner's folders"
+[[ -z "$changeable" ]] || fail "the runner's folders lead to files that can still be changed: ${changeable%%$'\n'*}"
+
 # Root lists the user's rules, because a failed listing by the user proves nothing.
 # shellcheck disable=SC2016 # bash -c expands it
 rules="$(as_root /usr/bin/bash -c '/usr/bin/truncate -s 0 /etc/sudoers.d/runner; /usr/bin/sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
