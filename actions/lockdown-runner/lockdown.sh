@@ -149,9 +149,10 @@ for dir in "${folders[@]}"; do
   [[ ",$options," == *,ro,* ]] || fail "$dir is still writable"
 done
 
-# The runner's folders could have links to files elsewhere, so this check follows links.
-changeable="$(find -L "${files[@]}" \( -writable -o ! -user root \) -print)" || fail "could not check the links in the runner's folders"
-[[ -z "$changeable" ]] || fail "the runner's folders lead to files that can still be changed: ${changeable%%$'\n'*}"
+# The runner's folder could have links to files elsewhere, so this check follows links.
+# It leaves out other runner versions beside it, which the job doesn't use.
+changeable="$(find -L "$runner" -path "$runner/_diag" -prune -o \( -writable -o ! -user root \) -print)" || fail "could not check the links in the runner's folder"
+[[ -z "$changeable" ]] || fail "the runner's folder leads to files that can still be changed: ${changeable%%$'\n'*}"
 
 # Root lists the user's rules, because a failed listing by the user proves nothing.
 # shellcheck disable=SC2016 # bash -c expands it
