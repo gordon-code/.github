@@ -396,6 +396,7 @@ jobs:
           - runner in another folder
           - Node.js programs in another folder
           - link to a writable folder
+          - link to a folder of the job's user
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -558,6 +559,13 @@ jobs:
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               ln -s "$RUNNER_TEMP" "${program%/bin/*}/externals/outside"
+          # Nobody can write to it now, but its owner could change that.
+          - case: link to a folder of the job's user
+            expected: "the runner's folder leads to files that can still be changed: /"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              mkdir -m 0555 "$RUNNER_TEMP/closed"
+              ln -s "$RUNNER_TEMP/closed" "${program%/bin/*}/externals/outside"
           # This mount command reports success but skips the folder named in the case.
           - case: writable /usr
             expected: /usr is still writable

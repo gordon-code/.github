@@ -150,7 +150,7 @@ for dir in "${folders[@]}"; do
 done
 
 # The runner's folder could have links to files elsewhere, so this check follows links.
-# It leaves out other runner versions beside it, which the job doesn't use.
+# It leaves out links without a target, and other runner versions, which the job doesn't use.
 changeable="$(find -L "$runner" -path "$runner/_diag" -prune -o \( -writable -o ! -user root \) -print)" || fail "could not check the links in the runner's folder"
 [[ -z "$changeable" ]] || fail "the runner's folder leads to files that can still be changed: ${changeable%%$'\n'*}"
 
