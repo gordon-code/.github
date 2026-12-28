@@ -101,7 +101,7 @@ jobs:
           # The runner's current folder is bin. This link leads there past any later mount.
           program="$(readlink "/proc/$worker/exe")"
           runner="${program%/bin/*}"
-          for path in "$(dirname "$runner")" "$runner" "$runner"/{bin,bin/Runner.Worker.dll,externals/,externals/node24/bin/node} "/proc/$worker/cwd/"; do
+          for path in "$(dirname "$runner")" "$runner" "$runner"/{bin,bin/Runner.Worker.dll,externals/} "$runner"/externals/node*/bin/node "/proc/$worker/cwd/"; do
             test -w "$path"
           done
           echo "This user can write to the runner's own files in $runner"
@@ -180,25 +180,25 @@ jobs:
           worker="$(pgrep -x Runner.Worker)"
           program="$(readlink "/proc/$worker/exe")"
           runner="${program%/bin/*}"
-          for path in "$runner"/{new-file,bin/new-file,bin/Runner.Worker.dll} "/proc/$worker/cwd/"{new-file,Runner.Worker.dll}; do
+          top="$(cut -d / -f 1-4 <<<"$runner")"
+          # An immutable folder gives "Operation not permitted". On ubuntu-24.04, externals is
+          # in /opt, which is read-only too.
+          for path in "$top/new-file" "$runner"/{new-file,bin/new-file,bin/Runner.Worker.dll,externals/new-file} \
+            "$runner"/externals/node*/bin/node "/proc/$worker/cwd/"{new-file,Runner.Worker.dll}; do
             must_fail touch "$path" 2> "$RUNNER_TEMP/touch.log"
-            grep "Permission denied" "$RUNNER_TEMP/touch.log"
+            grep -E "Permission denied|Operation not permitted|Read-only file system" "$RUNNER_TEMP/touch.log"
           done
-          # On ubuntu-24.04 these are in /opt, which is read-only too.
-          for path in "$runner"/externals/{new-file,node24/bin/node}; do
-            must_fail touch "$path" 2> "$RUNNER_TEMP/touch.log"
-            grep -E "Permission denied|Read-only file system" "$RUNNER_TEMP/touch.log"
-          done
-          [[ "$(stat -L -c '%U %A' "$runner"/externals/{,node24/bin/node})" == $'root drwxr-xr-x\nroot -rwxr-xr-x' ]]
-          # The user owns the home folder, so only the mount keeps the top folder there.
+          changeable="$(find "$top" "$(readlink -f "$runner/externals")" -path "$runner/_diag" -prune -o \( ! -user root -o ! -type l -perm /022 \) -print)"
+          [[ -z "$changeable" ]]
           dir="$runner"
-          while [[ "$(dirname "$dir")" != "$HOME" ]]; do
+          while [[ "$dir" != "$top" ]]; do
             must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
-            grep "Permission denied" "$RUNNER_TEMP/mv.log"
+            grep -E "Permission denied|Operation not permitted" "$RUNNER_TEMP/mv.log"
             dir="$(dirname "$dir")"
           done
-          must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
-          grep "Device or resource busy" "$RUNNER_TEMP/mv.log"
+          # The user owns the folder above this one, so only the immutable flag keeps it there.
+          must_fail mv "$top" "$top-moved" 2> "$RUNNER_TEMP/mv.log"
+          grep "Operation not permitted" "$RUNNER_TEMP/mv.log"
           touch "$runner"/_diag/{,pages/,blocks/}new-file
           rm "$runner"/_diag/{,pages/,blocks/}new-file
 
@@ -236,9 +236,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     env:
-      ROOT_PROGRAMS: bash chmod chown env false find mount sudo sysctl systemctl true truncate
+      ROOT_PROGRAMS: bash chattr chmod chown env false find mount sudo sysctl systemctl true truncate
       # The script finds these by name. It sets PATH once for all of them, so the list doesn't have to be complete.
-      USER_PROGRAMS: awk grep id mountpoint namei pgrep readlink stat uname
+      USER_PROGRAMS: awk grep id lsattr namei pgrep readlink stat uname
     # Once the stand-ins are in place, steps would find them first too, so they need full paths.
     defaults:
       run:
@@ -393,9 +393,12 @@ jobs:
           - broken check of the runner's files
           - runner folder that can be moved
           - writable /home
+          - /home of the job's user
           - runner in another folder
+          - listener in another folder
+          - work folder in the runner's folder
           - Node.js programs in another folder
-          - link to a writable folder
+          - link to another folder
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -522,19 +525,16 @@ jobs:
           - case: broken check of the runner's files
             expected: could not check who can change the runner's files
             sabotage: sudo ln -sf true /usr/bin/find
-          # This mount command reports success but skips the runner's folder.
+          # This chattr reports success but does nothing.
           - case: runner folder that can be moved
-            expected: can still be moved
-            sabotage: |
-              sudo mv /usr/bin/mount /usr/bin/real-mount
-              sudo tee /usr/bin/mount <<'EOF'
-              #!/usr/bin/bash
-              [[ "${*: -1}" == /home/* ]] || exec /usr/bin/real-mount "$@"
-              EOF
-              sudo chmod 0755 /usr/bin/mount
+            expected: "the runner's folder can still be moved"
+            sabotage: sudo ln -sf true /usr/bin/chattr
           - case: writable /home
             expected: /home can still be changed
             sabotage: sudo chmod o+w /home
+          - case: /home of the job's user
+            expected: /home can still be changed
+            sabotage: sudo chown runner /home
           # This readlink gives a folder that the script doesn't know how to protect.
           - case: runner in another folder
             expected: "the runner is in an unexpected folder: /srv/runner/bin/Runner.Worker"
@@ -545,6 +545,22 @@ jobs:
               echo /srv/runner/bin/Runner.Worker
               EOF
               sudo chmod 0755 /usr/bin/readlink
+          # The same, only for Runner.Listener.
+          - case: listener in another folder
+            expected: Runner.Listener is not in the same folder as Runner.Worker
+            sabotage: |
+              sudo mv /usr/bin/readlink /usr/bin/real-readlink
+              sudo tee /usr/bin/readlink <<EOF
+              #!/usr/bin/bash
+              [[ "\$1" != /proc/$(pgrep -x Runner.Listener)/exe ]] || exec echo /srv/runner/bin/Runner.Listener
+              exec /usr/bin/real-readlink "\$@"
+              EOF
+              sudo chmod 0755 /usr/bin/readlink
+          - case: work folder in the runner's folder
+            expected: "the job's work folder is inside the runner's folder"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              sed -i "s|^set -euo pipefail|&\nRUNNER_TEMP='${program%/bin/*}/_work/_temp'|" actions/lockdown-runner/lockdown.sh
           - case: Node.js programs in another folder
             expected: "the runner's Node.js programs are in an unexpected folder: /home/runner/work/_temp/externals"
             sabotage: |
@@ -553,11 +569,12 @@ jobs:
               cp -r "$externals/" "$RUNNER_TEMP/externals"
               mv "$externals" "$externals-moved"
               ln -s "$RUNNER_TEMP/externals" "$externals"
-          - case: link to a writable folder
-            expected: "the runner's folder leads to files that can still be changed: /"
+          # The target is safe, but it isn't in a folder that root took over.
+          - case: link to another folder
+            expected: "the runner's folder has links to other places: /srv"
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
-              ln -s "$RUNNER_TEMP" "${program%/bin/*}/externals/outside"
+              ln -s /srv "${program%/bin/*}/externals/outside"
           # This mount command reports success but skips the folder named in the case.
           - case: writable /usr
             expected: /usr is still writable
