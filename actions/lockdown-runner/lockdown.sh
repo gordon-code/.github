@@ -15,7 +15,7 @@ fail() {
 # So everything that runs as root has a full path and is listed here.
 # The kernel runs /bin/false, for each crash.
 root_programs=(
-  /bin/false /usr/bin/bash /usr/bin/chmod /usr/bin/chown /usr/bin/env /usr/bin/mount
+  /bin/false /usr/bin/bash /usr/bin/chmod /usr/bin/chown /usr/bin/env /usr/bin/find /usr/bin/mount
   /usr/bin/sudo /usr/bin/systemctl /usr/bin/true /usr/bin/truncate /usr/sbin/sysctl
 )
 for program in "${root_programs[@]}"; do
@@ -105,6 +105,37 @@ found=0
 pgrep -u 0 -x 'dockerd|containerd|podman|buildkitd|crio' >/dev/null || found=$?
 ((found == 1)) || fail "a container daemon is still running"
 
+# The job's user owns the runner's files. A read-only mount wouldn't be enough: the
+# runner's links in /proc, such as its current folder, lead to the files without that mount.
+# So root takes them over, except the logs that the runner writes during the job.
+program="$(readlink "/proc/$worker/exe")" || fail "could not find the runner's files"
+[[ "$program" =~ ^(/home/[^/]+/[^/]+)/(.+/)?bin/Runner\.Worker$ ]] || fail "the runner is in an unexpected folder: $program"
+top="${BASH_REMATCH[1]}"
+runner="${program%/bin/*}"
+trees=("$top")
+# The runner's Node.js programs. On some images this is a link to /opt, which gets read-only below.
+externals="$(readlink -f "$runner/externals")" || fail "could not find the runner's Node.js programs"
+case "$externals" in
+  "$top"/*) ;;
+  /opt/*) trees+=("$externals") ;;
+  *) fail "the runner's Node.js programs are in an unexpected folder: $externals" ;;
+esac
+# The user owns the folder above the top folder, so they could rename it and put another
+# one in its place. A folder with a mount on it can't be renamed.
+as_root /usr/bin/mount --bind "$top" "$top" || fail "could not keep $top in place"
+mountpoint -q "$top" || fail "$top can still be moved"
+[[ ! -O /home && ! -w /home ]] || fail "/home can still be changed"
+files=("${trees[@]}" -path "$runner/_diag" -prune -o)
+as_root /usr/bin/find "${files[@]}" -exec /usr/bin/chown -h root:root {} + || fail "could not take over the runner's files"
+as_root /usr/bin/find "${files[@]}" ! -type l -exec /usr/bin/chmod go-w {} + || fail "could not close the runner's files"
+# The same rule as for the programs above, for every file and folder.
+changeable="$(find "${files[@]}" -printf '%M %u %p\n' | awk -v program="$program" '
+  $3 == program { listed = 1 }
+  $2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/) { print $3 }
+  END { exit !listed }
+')" || fail "could not check who can change the runner's files"
+[[ -z "$changeable" ]] || fail "the runner's files can still be changed: ${changeable%%$'\n'*}"
+
 # The images let everyone write to hundreds of thousands of files in /usr and /opt,
 # and to a few in /var/lib/gems.
 # Changing all their permissions takes minutes; a read-only mount takes no time.
@@ -118,9 +149,13 @@ for dir in "${folders[@]}"; do
   [[ ",$options," == *,ro,* ]] || fail "$dir is still writable"
 done
 
+# The runner's folders could have links to files elsewhere, so this check follows links.
+changeable="$(find -L "${files[@]}" -writable -print)" || fail "could not check the links in the runner's folders"
+[[ -z "$changeable" ]] || fail "the runner's folders lead to files that can still be changed: ${changeable%%$'\n'*}"
+
 # Root lists the user's rules, because a failed listing by the user proves nothing.
 # shellcheck disable=SC2016 # bash -c expands it
 rules="$(as_root /usr/bin/bash -c '/usr/bin/truncate -s 0 /etc/sudoers.d/runner; /usr/bin/sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
 [[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to system folders and sudo are closed."
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's files and system folders, and sudo are closed."
