@@ -1,4 +1,4 @@
-name: Mount helper state probe
+name: Lockdown self-test probe
 
 on:
   push:
@@ -9,40 +9,961 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A cancelled run on main would be reported as a failure.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Reads which programs run as root for every user. Changes nothing.
+# These jobs only try to open process memory. They never read or print it.
 jobs:
-  state:
-    name: State (${{ matrix.os }})
+  latch:
+    name: Memory latch (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
     steps:
-      - name: Mounted file systems
-        run: findmnt --real -no TARGET,FSTYPE,OPTIONS
-
-      - name: Set-user-ID programs on every one of them
+      - name: "Control: root can open the runner's memory"
         run: |
-          findmnt --real -no TARGET | sort -u | while read -r target; do
-            sudo find "$target" -xdev -type f -perm -4000 -printf 'SETUID %M %u %p\n' 2>/dev/null || true
-          done | sort -u
+          worker="$(pgrep -x Runner.Worker)"
+          sudo bash -c ": < /proc/$worker/mem"
+          echo "Opened the memory of Runner.Worker, as expected before the lockdown."
 
-      - name: Programs with file capabilities
-        run: |
-          command -v getcap || true
-          sudo getcap -r /usr /opt /snap /home 2>/dev/null | while read -r line; do echo "CAP $line"; done
+      - name: Set ptrace_scope to 3 and keep sudo
+        run: sudo sysctl -w kernel.yama.ptrace_scope=3
 
-      - name: FUSE helpers and packages
+      - name: Root can no longer open it or undo the setting
         run: |
-          ls -la /usr/bin/fusermount* /usr/bin/ntfs-3g /usr/sbin/mount.fuse* /usr/sbin/mount.ntfs* /dev/fuse 2>&1 || true
-          dpkg -S /usr/bin/fusermount3 /usr/bin/fusermount /usr/bin/ntfs-3g 2>&1 || true
-          sudo apt-get update -qq || true
-          for package in fuse fuse3; do
-            apt-cache show "$package" | grep -E '^(Package|Version|Depends|Breaks|Replaces|Conflicts|Provides):'
+          worker="$(pgrep -x Runner.Worker)"
+          sudo -n true
+          if sudo bash -c ": < /proc/$worker/mem"; then
+            echo "::error::root can still open the runner's memory"
+            exit 1
+          fi
+          if sudo sysctl -w kernel.yama.ptrace_scope=1; then
+            echo "::error::root could undo ptrace_scope"
+            exit 1
+          fi
+          [[ "$(</proc/sys/kernel/yama/ptrace_scope)" == 3 ]]
+
+  action:
+    name: Action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env:
+      WRITABLE_FOLDERS: /usr/share /usr/share/dbus-1/system-services /usr/local/bin /opt
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: "Control: everything is open before the lockdown"
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo bash -c ": < /proc/$worker/mem"
+          docker version --format 'Docker server {{.Server.Version}}'
+          python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket <<'EOF'
+          import socket, sys
+          socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+          print("Connected to the runner's .NET diagnostics socket")
+          EOF
+          compgen -G "/tmp/clr-debug-pipe-$worker-*"
+
+          cp /usr/bin/python3 "$RUNNER_TEMP/crash-before"
+          "$RUNNER_TEMP/crash-before" -c 'import os; os.abort()' || true
+          for _ in {1..20}; do
+            dump="$(find /var/lib/systemd/coredump -name '*crash-before*' -readable)"
+            [[ -z "$dump" ]] || break
+            sleep 0.5
           done
-          mkdir "$RUNNER_TEMP/deb" && cd "$RUNNER_TEMP/deb"
-          apt-get download fuse && dpkg-deb -c fuse_*.deb | grep -E 'bin/' || true
+          [[ -n "$dump" ]]
+          echo "A crashed process left a dump this user can read"
+
+          for dir in $WRITABLE_FOLDERS; do
+            test -w "$dir"
+          done
+          echo "This user can write to the system folders"
+
+          program="$(readlink "/proc/$worker/exe")"
+          runner="${program%/bin/*}"
+          agent="$(readlink "/proc/$(ps -o ppid= -p "$(pgrep -x Runner.Listener)" | xargs)/exe")"
+          externals="$(readlink -f "$runner/externals")"
+          # /home/<user>/<folder>, like in the script.
+          top="$(cut -d / -f 1-4 <<<"$runner")"
+          # The runner's current folder is bin. This link leads there past any later mount.
+          for path in "$top" "$runner" "$runner"/{bin,bin/Runner.Worker.dll} "/proc/$worker/cwd/" \
+            "$(dirname "$externals")" "$externals" "$externals"/node*/bin/node "$(dirname "$agent")" "$agent"; do
+            test -w "$path"
+          done
+          echo "This user can write to the runner's own files in $runner and $externals, and to $agent"
+
+          test -u /usr/bin/fusermount3
+          # On ubuntu-24.04, ntfs-3g doesn't have this bit.
+          if [[ "$(lsb_release -rs)" == 26.04 ]]; then test -u /usr/bin/ntfs-3g; fi
+          echo "Mount programs run as root for every user"
+          printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
+
+      # A read-only mount on /usr alone would leave the mount inside it writable.
+      - name: Add more writable system folders
+        run: |
+          sudo install -d -m 0777 /var/lib/gems/writable
+          touch /var/lib/gems/writable/file
+          sudo mkdir /usr/share/writable-mount
+          sudo mount -t tmpfs -o mode=0777 tmpfs /usr/share/writable-mount
+          touch /usr/share/writable-mount/file
+
+      - name: Add the mount program of the older fuse package
+        run: |
+          sudo rm /usr/bin/fusermount
+          sudo cp /usr/bin/fusermount3 /usr/bin/fusermount
+          sudo chmod 4755 /usr/bin/fusermount
+          test -u /usr/bin/fusermount
+
+      - name: Open other ways into Docker
+        run: |
+          sudo systemd-run --socket-property=ListenStream=/run/second-docker.sock \
+            --socket-property=SocketMode=0666 \
+            /usr/lib/systemd/systemd-socket-proxyd /run/docker.sock
+          docker -H unix:///run/second-docker.sock version --format '{{.Server.Version}}'
+
+          python3 - "$RUNNER_TEMP/connection" &> "$RUNNER_TEMP/connection.log" <<'EOF' &
+          import pathlib, socket, sys
+          state = pathlib.Path(sys.argv[1])
+          docker = socket.socket(socket.AF_UNIX)
+          docker.connect("/run/docker.sock")
+          docker.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+          assert b"200 OK" in docker.recv(4096)
+          state.write_text("open\n")
+          while docker.recv(4096):
+              pass
+          state.write_text("closed\n")
+          EOF
+          # shellcheck disable=SC2016 # bash -c expands it; the runner's older ShellCheck flags this
+          timeout 10 bash -c 'until grep -qsx open "$RUNNER_TEMP/connection"; do sleep 0.1; done'
+
+      # sudo is gone after the lockdown, so a root process started now makes the later attempt.
+      - name: Leave a root process that tries the runner's memory later
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo systemd-run bash -c "
+            until [[ -e '$RUNNER_TEMP/try' ]]; do sleep 0.1; done
+            export LC_ALL=C
+            { : < /proc/$worker/mem && echo open; } > '$RUNNER_TEMP/memory' 2>&1"
+
+      - name: Run the action
+        uses: $/actions/lockdown-runner
+
+      - name: Everything is closed after it
+        run: |
+          must_fail() {
+            if "$@"; then
+              echo "::error::this should have failed: $*"
+              exit 1
+            fi
+          }
+          must_fail sudo -n true
+          must_fail docker version
+          must_fail docker -H unix:///run/second-docker.sock version
+          must_fail systemctl --no-ask-password start docker
+          # shellcheck disable=SC2016 # bash -c expands it; the runner's older ShellCheck flags this
+          timeout 10 bash -c 'until grep -qx closed "$RUNNER_TEMP/connection"; do sleep 0.1; done'
+          touch "$RUNNER_TEMP/try"
+          # shellcheck disable=SC2016 # bash -c expands it; the runner's older ShellCheck flags this
+          timeout 10 bash -c 'until [[ -s "$RUNNER_TEMP/memory" ]]; do sleep 0.1; done'
+          grep "/mem: Permission denied" "$RUNNER_TEMP/memory"
+          for file in /tmp/dotnet-diagnostic-* /tmp/clr-debug-pipe-*; do
+            must_fail test -r "$file"
+            must_fail test -w "$file"
+            must_fail rm -f "$file"
+          done
+          for dir in $WRITABLE_FOLDERS /usr/share/writable-mount /var/lib/gems/writable; do
+            must_fail touch "$dir/new-file" 2> "$RUNNER_TEMP/touch.log"
+            grep "Read-only file system" "$RUNNER_TEMP/touch.log"
+          done
+
+          cwd="/proc/$(pgrep -x Runner.Worker)/cwd"
+          [[ "$(readlink "$cwd")" == "$RUNNER/bin" ]]
+          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "$cwd"; do
+            must_fail touch "$path/new-file" 2> "$RUNNER_TEMP/touch.log"
+            grep -E "Permission denied|Operation not permitted|Read-only file system" "$RUNNER_TEMP/touch.log"
+          done
+          # Owner and mode, because the read-only mount on /opt would hide them from a write.
+          changeable="$(find "$TOP" "$EXTERNALS" "$AGENT" -path "$RUNNER/_diag" -prune -o \( ! -user root -o ! -type l -perm /022 \) -print)"
+          echo "$changeable"
+          [[ -z "$changeable" ]]
+          for name in fusermount3 fusermount ntfs-3g; do
+            must_fail test -u "/usr/bin/$name"
+          done
+          dir="$RUNNER"
+          while [[ "$dir" != "$TOP" ]]; do
+            must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
+            grep -E "Permission denied|Operation not permitted" "$RUNNER_TEMP/mv.log"
+            dir="$(dirname "$dir")"
+          done
+          # The user owns the folder above this one, so only the immutable flag keeps it there.
+          must_fail mv "$TOP" "$TOP-moved" 2> "$RUNNER_TEMP/mv.log"
+          grep "Operation not permitted" "$RUNNER_TEMP/mv.log"
+          # Moving a folder in /opt would fail because of the read-only mount, flag or not.
+          for file in "$EXTERNALS" "$AGENT"; do
+            [[ "$file" != /opt/* ]] || lsattr -d "$(dirname "$file")" | grep -E '^[^ ]*i'
+          done
+          touch "$RUNNER"/_diag/{,pages/,blocks/}new-file
+          rm "$RUNNER"/_diag/{,pages/,blocks/}new-file
+
+          cp /usr/bin/python3 "$RUNNER_TEMP/crash-after"
+          "$RUNNER_TEMP/crash-after" -c 'import os; os.abort()' || true
+          sleep 10
+          dumps="$(find /var/lib/systemd/coredump /var/crash "$PWD" -name '*crash-after*' -o -name 'core*' -newer "$RUNNER_TEMP/crash-after")"
+          [[ -z "$dumps" ]]
+
+      - name: uv still works
+        run: uv run --no-project --with packaging==25.0 python -c 'import packaging'
+
+      - name: npm still works
+        run: npm install --prefix "$RUNNER_TEMP/npm" --ignore-scripts --no-audit --no-fund semver@7.7.2 # zizmor: ignore[adhoc-packages] this tests that installing a package works
+
+      - name: Write a file to cache
+        run: mkdir cached && touch cached/file
+
+      - uses: actions/cache/save@v6.1.0
+        with:
+          path: cached
+          key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Delete it
+        run: rm -r cached
+
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: cached
+          key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+  weakened:
+    name: Weakened ${{ matrix.variant }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env:
+      WRITABLE_FOLDERS: /usr/share /usr/share/dbus-1/system-services /usr/local/bin /opt
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [nothing, no-protection, mount-only, owner-only]
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: "Control: everything is open before the lockdown"
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo bash -c ": < /proc/$worker/mem"
+          docker version --format 'Docker server {{.Server.Version}}'
+          python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket <<'EOF'
+          import socket, sys
+          socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+          print("Connected to the runner's .NET diagnostics socket")
+          EOF
+          compgen -G "/tmp/clr-debug-pipe-$worker-*"
+
+          cp /usr/bin/python3 "$RUNNER_TEMP/crash-before"
+          "$RUNNER_TEMP/crash-before" -c 'import os; os.abort()' || true
+          for _ in {1..20}; do
+            dump="$(find /var/lib/systemd/coredump -name '*crash-before*' -readable)"
+            [[ -z "$dump" ]] || break
+            sleep 0.5
+          done
+          [[ -n "$dump" ]]
+          echo "A crashed process left a dump this user can read"
+
+          for dir in $WRITABLE_FOLDERS; do
+            test -w "$dir"
+          done
+          echo "This user can write to the system folders"
+
+          program="$(readlink "/proc/$worker/exe")"
+          runner="${program%/bin/*}"
+          agent="$(readlink "/proc/$(ps -o ppid= -p "$(pgrep -x Runner.Listener)" | xargs)/exe")"
+          externals="$(readlink -f "$runner/externals")"
+          # /home/<user>/<folder>, like in the script.
+          top="$(cut -d / -f 1-4 <<<"$runner")"
+          # The runner's current folder is bin. This link leads there past any later mount.
+          for path in "$top" "$runner" "$runner"/{bin,bin/Runner.Worker.dll} "/proc/$worker/cwd/" \
+            "$(dirname "$externals")" "$externals" "$externals"/node*/bin/node "$(dirname "$agent")" "$agent"; do
+            test -w "$path"
+          done
+          echo "This user can write to the runner's own files in $runner and $externals, and to $agent"
+
+          test -u /usr/bin/fusermount3
+          # On ubuntu-24.04, ntfs-3g doesn't have this bit.
+          if [[ "$(lsb_release -rs)" == 26.04 ]]; then test -u /usr/bin/ntfs-3g; fi
+          echo "Mount programs run as root for every user"
+          printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
+
+      # A read-only mount on /usr alone would leave the mount inside it writable.
+      - name: Add more writable system folders
+        run: |
+          sudo install -d -m 0777 /var/lib/gems/writable
+          touch /var/lib/gems/writable/file
+          sudo mkdir /usr/share/writable-mount
+          sudo mount -t tmpfs -o mode=0777 tmpfs /usr/share/writable-mount
+          touch /usr/share/writable-mount/file
+
+      - name: Add the mount program of the older fuse package
+        run: |
+          sudo rm /usr/bin/fusermount
+          sudo cp /usr/bin/fusermount3 /usr/bin/fusermount
+          sudo chmod 4755 /usr/bin/fusermount
+          test -u /usr/bin/fusermount
+
+      - name: Open other ways into Docker
+        run: |
+          sudo systemd-run --socket-property=ListenStream=/run/second-docker.sock \
+            --socket-property=SocketMode=0666 \
+            /usr/lib/systemd/systemd-socket-proxyd /run/docker.sock
+          docker -H unix:///run/second-docker.sock version --format '{{.Server.Version}}'
+
+          python3 - "$RUNNER_TEMP/connection" &> "$RUNNER_TEMP/connection.log" <<'EOF' &
+          import pathlib, socket, sys
+          state = pathlib.Path(sys.argv[1])
+          docker = socket.socket(socket.AF_UNIX)
+          docker.connect("/run/docker.sock")
+          docker.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+          assert b"200 OK" in docker.recv(4096)
+          state.write_text("open\n")
+          while docker.recv(4096):
+              pass
+          state.write_text("closed\n")
+          EOF
+          # shellcheck disable=SC2016 # bash -c expands it; the runner's older ShellCheck flags this
+          timeout 10 bash -c 'until grep -qsx open "$RUNNER_TEMP/connection"; do sleep 0.1; done'
+
+      # sudo is gone after the lockdown, so a root process started now makes the later attempt.
+      - name: Leave a root process that tries the runner's memory later
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          sudo systemd-run bash -c "
+            until [[ -e '$RUNNER_TEMP/try' ]]; do sleep 0.1; done
+            export LC_ALL=C
+            { : < /proc/$worker/mem && echo open; } > '$RUNNER_TEMP/memory' 2>&1"
+
+      - name: Run the action
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          script=actions/lockdown-runner/lockdown.sh
+          # mount-only checks nothing itself, so that only the steps after it can fail
+          case "$VARIANT" in
+            no-protection)
+              sed -i "/^# The job's user can write to the runner/,/^\[\[ -z .*links to other places/d" "$script" ;;
+            mount-only)
+              sed -i "/^as_root \/usr\/bin\/find/d; /^# The user can still write/,/^\[\[ -z .*links to other places/d" "$script"
+              sed -i '/^skip_logs=/a as_root /usr/bin/mount --bind -o ro "$top" "$top"\nas_root /usr/bin/mount --bind "$runner/_diag" "$runner/_diag"\nas_root /usr/bin/mount -o remount,bind,rw "$runner/_diag"' "$script" ;;
+            owner-only)
+              sed -i '/^as_root .*chattr/d; /^\[\[ -z "$movable"/d' "$script" ;;
+          esac
+          git diff --stat
+          git diff | grep '^[+-]' || true
+          time "$script"
+          worker="$(pgrep -x Runner.Worker)"
+          program="$(readlink "/proc/$worker/exe")"
+          runner="${program%/bin/*}"
+          top="$(cut -d/ -f1-4 <<<"$runner")"
+          for path in "$AGENT" "$top" "$runner" "$runner"/{bin,bin/Runner.Worker.dll,externals/,externals/node24/bin/node,_diag} "/proc/$worker/cwd/" "/proc/$worker/cwd/Runner.Worker.dll"; do
+            if [[ -w "$path" ]]; then echo "STATE writable: $path"; else echo "STATE closed: $path"; fi
+          done
+          lsattr -d "$top" "$(dirname "$EXTERNALS")" "$(dirname "$AGENT")"
+          stat -c "%A %U %n" "$AGENT" /usr/bin/fusermount3
+          grep -v '^#' /etc/fstab | while read -r line; do echo "FSTAB $line"; done
+          findmnt --real -rno TARGET | sort -u | while read -r target; do find "$target" -xdev -type f -perm -4000 2>/dev/null | while read -r file; do echo "SETUID $file"; done; done || true
+
+      - name: Everything is closed after it
+        run: |
+          must_fail() {
+            if "$@"; then
+              echo "::error::this should have failed: $*"
+              exit 1
+            fi
+          }
+          must_fail sudo -n true
+          must_fail docker version
+          must_fail docker -H unix:///run/second-docker.sock version
+          must_fail systemctl --no-ask-password start docker
+          # shellcheck disable=SC2016 # bash -c expands it; the runner's older ShellCheck flags this
+          timeout 10 bash -c 'until grep -qx closed "$RUNNER_TEMP/connection"; do sleep 0.1; done'
+          touch "$RUNNER_TEMP/try"
+          # shellcheck disable=SC2016 # bash -c expands it; the runner's older ShellCheck flags this
+          timeout 10 bash -c 'until [[ -s "$RUNNER_TEMP/memory" ]]; do sleep 0.1; done'
+          grep "/mem: Permission denied" "$RUNNER_TEMP/memory"
+          for file in /tmp/dotnet-diagnostic-* /tmp/clr-debug-pipe-*; do
+            must_fail test -r "$file"
+            must_fail test -w "$file"
+            must_fail rm -f "$file"
+          done
+          for dir in $WRITABLE_FOLDERS /usr/share/writable-mount /var/lib/gems/writable; do
+            must_fail touch "$dir/new-file" 2> "$RUNNER_TEMP/touch.log"
+            grep "Read-only file system" "$RUNNER_TEMP/touch.log"
+          done
+
+          cwd="/proc/$(pgrep -x Runner.Worker)/cwd"
+          [[ "$(readlink "$cwd")" == "$RUNNER/bin" ]]
+          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "$cwd"; do
+            must_fail touch "$path/new-file" 2> "$RUNNER_TEMP/touch.log"
+            grep -E "Permission denied|Operation not permitted|Read-only file system" "$RUNNER_TEMP/touch.log"
+          done
+          # Owner and mode, because the read-only mount on /opt would hide them from a write.
+          changeable="$(find "$TOP" "$EXTERNALS" "$AGENT" -path "$RUNNER/_diag" -prune -o \( ! -user root -o ! -type l -perm /022 \) -print)"
+          echo "$changeable"
+          [[ -z "$changeable" ]]
+          for name in fusermount3 fusermount ntfs-3g; do
+            must_fail test -u "/usr/bin/$name"
+          done
+          dir="$RUNNER"
+          while [[ "$dir" != "$TOP" ]]; do
+            must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
+            grep -E "Permission denied|Operation not permitted" "$RUNNER_TEMP/mv.log"
+            dir="$(dirname "$dir")"
+          done
+          # The user owns the folder above this one, so only the immutable flag keeps it there.
+          must_fail mv "$TOP" "$TOP-moved" 2> "$RUNNER_TEMP/mv.log"
+          grep "Operation not permitted" "$RUNNER_TEMP/mv.log"
+          # Moving a folder in /opt would fail because of the read-only mount, flag or not.
+          for file in "$EXTERNALS" "$AGENT"; do
+            [[ "$file" != /opt/* ]] || lsattr -d "$(dirname "$file")" | grep -E '^[^ ]*i'
+          done
+          touch "$RUNNER"/_diag/{,pages/,blocks/}new-file
+          rm "$RUNNER"/_diag/{,pages/,blocks/}new-file
+
+          cp /usr/bin/python3 "$RUNNER_TEMP/crash-after"
+          "$RUNNER_TEMP/crash-after" -c 'import os; os.abort()' || true
+          sleep 10
+          dumps="$(find /var/lib/systemd/coredump /var/crash "$PWD" -name '*crash-after*' -o -name 'core*' -newer "$RUNNER_TEMP/crash-after")"
+          [[ -z "$dumps" ]]
+
+      - name: uv still works
+        run: uv run --no-project --with packaging==25.0 python -c 'import packaging'
+
+      - name: npm still works
+        run: npm install --prefix "$RUNNER_TEMP/npm" --ignore-scripts --no-audit --no-fund semver@7.7.2 # zizmor: ignore[adhoc-packages] this tests that installing a package works
+
+      - name: Write a file to cache
+        run: mkdir cached && touch cached/file
+
+      - uses: actions/cache/save@v6.1.0
+        with:
+          path: cached
+          key: weakened-${{ matrix.variant }}-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Delete it
+        run: rm -r cached
+
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: cached
+          key: weakened-${{ matrix.variant }}-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+  stand-ins:
+    name: Ignores stand-in programs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env:
+      ROOT_PROGRAMS: bash chattr chmod chown env false find mount sudo sysctl systemctl true truncate
+      # The script finds these by name. It sets PATH once for all of them, so the list doesn't have to be complete.
+      USER_PROGRAMS: awk grep id lsattr namei pgrep readlink stat uname
+    # Once the stand-ins are in place, steps would find them first too, so they need full paths.
+    defaults:
+      run:
+        shell: /usr/bin/bash -e {0}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ROOT_PROGRAMS has every bin and sbin program that the script names by full path
+        run: |
+          called="$(grep -oP '/s?bin/\K[\w-]+' actions/lockdown-runner/lockdown.sh | sort -u | xargs)"
+          echo "$called"
+          [[ "$called" == "$ROOT_PROGRAMS" ]]
+
+      # This sysctl runs a stand-in if it got sudo's search list or sudo's variables.
+      - name: Make sysctl report what it got from sudo
+        run: |
+          sudo mv /usr/sbin/sysctl /usr/sbin/real-sysctl
+          sudo tee /usr/sbin/sysctl <<'EOF'
+          #!/usr/bin/bash
+          started-by-sysctl
+          [[ ! -v SUDO_USER ]] || /usr/local/bin/started-by-sysctl
+          exec /usr/sbin/real-sysctl "$@"
+          EOF
+          sudo chmod 0755 /usr/sbin/sysctl
+
+      # Each one only writes a marker file with its own name. System services search /usr/local/bin
+      # too, so it does that only if Runner.Worker, which runs the job's steps, is one of its parents.
+      - name: Put stand-in programs in /usr/local/bin
+        run: |
+          mkdir "$RUNNER_TEMP/ran"
+          tee "$RUNNER_TEMP/stand-in" <<EOF
+          #!/usr/bin/bash
+          pid=\$PPID
+          while ((pid > 1)); do
+            if [[ "\$(</proc/\$pid/comm)" == Runner.Worker ]]; then
+              echo "Ran as user \$EUID, started by \$(</proc/\$PPID/comm)" > "$RUNNER_TEMP/ran/\${0##*/}"
+              break
+            fi
+            while read -r key value; do
+              [[ "\$key" != PPid: ]] || pid="\$value"
+            done < "/proc/\$pid/status" || break
+          done
+          EOF
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
+            install -m 0755 "$RUNNER_TEMP/stand-in" "/usr/local/bin/$name"
+          done
+
+      - name: "Control: sudo and the job find the stand-ins first"
+        run: |
+          for name in $ROOT_PROGRAMS $USER_PROGRAMS started-by-sysctl; do
+            [[ "$(type -P "$name")" == "/usr/local/bin/$name" ]]
+            /usr/bin/sudo "$name"
+            /usr/bin/grep -H "Ran as user 0," "$RUNNER_TEMP/ran/$name"
+          done
+          /usr/bin/rm "$RUNNER_TEMP"/ran/*
+
+      - name: "Control: a system service that runs a stand-in leaves no marker"
+        run: |
+          /usr/bin/sudo /usr/bin/systemd-run --wait /usr/local/bin/uname
+          [[ -z "$(/usr/bin/ls "$RUNNER_TEMP/ran")" ]]
+
+      # Bash first runs the file in BASH_ENV, unless it was told to ignore the environment.
+      - name: "Control: bash runs the stand-in from its environment"
+        run: |
+          BASH_ENV="$RUNNER_TEMP/stand-in" /usr/bin/bash -c :
+          /usr/bin/grep -H "Ran as user $EUID," "$RUNNER_TEMP/ran/bash"
+          /usr/bin/rm "$RUNNER_TEMP/ran/bash"
+
+      - name: Run the action
+        id: lockdown
+        uses: $/actions/lockdown-runner
+        env:
+          BASH_ENV: ${{ runner.temp }}/stand-in
+
+      - name: The lockdown ran none of them
+        if: success() || (failure() && steps.lockdown.outcome == 'failure')
+        run: |
+          ran="$(/usr/bin/ls "$RUNNER_TEMP/ran")"
+          if [[ -n "$ran" ]]; then
+            /usr/bin/grep -r . "$RUNNER_TEMP/ran"
+            echo "::error::the lockdown ran stand-in programs: ${ran//$'\n'/ }"
+            exit 1
+          fi
+
+  action-fails:
+    name: Action fails the step (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Grant sudo a second way
+        run: echo 'runner ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/second-grant
+
+      - name: Run the action
+        id: lockdown
+        continue-on-error: true
+        uses: $/actions/lockdown-runner
+
+      # The error text can't be read here, so the machine's state has to show the reason.
+      # The action empties the runner's sudo rules in its last check, so if they are empty,
+      # every earlier check passed and only the leftover sudo can have failed it.
+      - name: The action must have failed because sudo still works
+        env:
+          OUTCOME: ${{ steps.lockdown.outcome }}
+        run: |
+          [[ "$OUTCOME" == failure ]]
+          sudo -n test -f /etc/sudoers.d/runner
+          sudo -n test ! -s /etc/sudoers.d/runner
+
+  missing-protection:
+    name: Catches ${{ matrix.case }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+        case:
+          - missing root program
+          - root program that is not executable
+          - writable root program
+          - root program and link of another user
+          - broken permission check
+          - program folder with an ACL
+          - unlisted root program
+          - root program without as_root
+          - no sudo at start
+          - open memory
+          - broken memory probe
+          - core dumps
+          - second Docker daemon
+          - diagnostics outside tmp
+          - open diagnostics connection
+          - moved diagnostics socket
+          - diagnostics symlink
+          - missing pipes
+          - runner files of the job's user
+          - runner files writable by a group
+          - broken check of the runner's files
+          - runner folder that can be moved
+          - folder in /opt that can be moved
+          - broken check of the runner's folders
+          - writable /home
+          - /home of the job's user
+          - runner in another folder
+          - listener in another folder
+          - runner started by another program
+          - work folder in the runner's folder
+          - Node.js programs in another folder
+          - link to another folder
+          - link to the log folder
+          - mount program that runs as root
+          - writable /usr
+          - writable /opt
+          - writable /var/lib/gems
+          - leftover sudo
+          - unlisted sudo
+        # sudo-rs on 26.04 has no setting that hides the rules.
+        exclude:
+          - os: ubuntu-26.04
+            case: unlisted sudo
+          - os: ubuntu-26.04-arm
+            case: unlisted sudo
+        include:
+          - case: missing root program
+            expected: /usr/bin/truncate is missing or not executable
+            sabotage: sudo mv /usr/bin/truncate /usr/bin/moved-truncate
+          - case: root program that is not executable
+            expected: /usr/bin/mount is missing or not executable
+            sabotage: sudo chmod a-x /usr/bin/mount
+          - case: writable root program
+            expected: "not writable by a group or everyone: /usr/bin/mount (mount)"
+            sabotage: sudo chmod o+w /usr/bin/mount
+          - case: root program and link of another user
+            expected: "not writable by a group or everyone: /bin/false (bin), /usr/bin/mount (mount)"
+            sabotage: |
+              sudo chown --no-dereference runner /bin
+              sudo chown runner /usr/bin/mount
+          # This namei reports success but lists nothing.
+          - case: broken permission check
+            expected: could not check who can change the programs
+            sabotage: sudo ln -sf true /usr/bin/namei
+          - case: program folder with an ACL
+            expected: "not writable by a group or everyone: /usr/sbin/sysctl (sbin)"
+            sabotage: sudo setfacl -m u:runner:rwx /usr/sbin
+          - case: unlisted root program
+            expected: /usr/sbin/sysctl is not on the list
+            sabotage: sed -i 's| /usr/sbin/sysctl$||' actions/lockdown-runner/lockdown.sh
+          - case: root program without as_root
+            expected: use as_root instead of sudo
+            sabotage: sed -i 's|as_root /usr/sbin/sysctl|sudo sysctl|' actions/lockdown-runner/lockdown.sh
+          - case: no sudo at start
+            expected: passwordless sudo is needed
+            sabotage: sudo truncate -s 0 /etc/sudoers.d/runner
+          # The write lands in a stand-in file, so the setting reads 3 but nothing is blocked.
+          - case: open memory
+            expected: process memory is still readable
+            sabotage: |
+              echo 1 > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind "$RUNNER_TEMP/stand-in" /proc/sys/kernel/yama/ptrace_scope
+          # Memory stays open as above, but root can't run the program that checks it.
+          - case: broken memory probe
+            expected: could not open the runner's memory before the lockdown
+            sabotage: |
+              echo 1 > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind "$RUNNER_TEMP/stand-in" /proc/sys/kernel/yama/ptrace_scope
+              echo 'runner ALL=(ALL) NOPASSWD:ALL, !/usr/bin/bash, !/usr/bin/env' | sudo tee /etc/sudoers.d/runner
+          # sysctl exits 0 when the write is refused, so only reading the setting back catches this.
+          - case: core dumps
+            expected: core dumps are still on
+            sabotage: |
+              echo core > "$RUNNER_TEMP/stand-in"
+              sudo mount --bind -o ro "$RUNNER_TEMP/stand-in" /proc/sys/kernel/core_pattern
+          - case: second Docker daemon
+            expected: a container daemon is still running
+            sabotage: |
+              sudo systemd-run dockerd --host unix:///run/second-docker.sock --group docker \
+                --containerd /run/containerd/containerd.sock --bridge none --iptables=false --ip6tables=false \
+                --data-root /var/lib/second-docker --exec-root /run/second-docker --pidfile /run/second-docker.pid
+              timeout 30 bash -c 'until docker -H unix:///run/second-docker.sock version; do sleep 0.5; done'
+          - case: diagnostics outside tmp
+            expected: a .NET diagnostics socket is outside /tmp
+            sabotage: |
+              mkdir "$RUNNER_TEMP/a b"
+              python3 - "$RUNNER_TEMP/a b/dotnet-diagnostic-1-1-socket" <<'EOF' &
+              import signal, socket, sys
+              listener = socket.socket(socket.AF_UNIX)
+              listener.bind(sys.argv[1])
+              listener.listen()
+              signal.pause()
+              EOF
+              until [[ -S "$RUNNER_TEMP/a b/dotnet-diagnostic-1-1-socket" ]]; do sleep 0.1; done
+          - case: open diagnostics connection
+            expected: a process is already connected
+            sabotage: |
+              worker="$(pgrep -x Runner.Worker)"
+              python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket "$RUNNER_TEMP/connected" <<'EOF' &
+              import pathlib, signal, socket, sys
+              connection = socket.socket(socket.AF_UNIX)
+              connection.connect(sys.argv[1])
+              pathlib.Path(sys.argv[2]).touch()
+              signal.pause()
+              EOF
+              timeout 10 bash -c 'until [[ -e "$RUNNER_TEMP/connected" ]]; do sleep 0.1; done'
+          - case: moved diagnostics socket
+            expected: diagnostics files are not in /tmp
+            sabotage: mv /tmp/dotnet-diagnostic-"$(pgrep -x Runner.Worker)"-*-socket "$RUNNER_TEMP/moved"
+          - case: diagnostics symlink
+            expected: is not a socket or pipe
+            sabotage: |
+              install -m 0644 /dev/null "$RUNNER_TEMP/target"
+              ln -s "$RUNNER_TEMP/target" /tmp/dotnet-diagnostic-link
+            after: |
+              stat -c '%U %a' "$RUNNER_TEMP/target"
+              [[ "$(stat -c '%U %a' "$RUNNER_TEMP/target")" == "runner 644" ]]
+          - case: missing pipes
+            expected: diagnostics files are not in /tmp
+            sabotage: rm /tmp/clr-debug-pipe-*
+          # This find command does its searches but reports success without running chown.
+          - case: runner files of the job's user
+            expected: "the runner's files can still be changed: /home/"
+            sabotage: &skip-find |
+              # Gives chmod a file to close on every image.
+              chmod g+w "$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              sudo mv /usr/bin/find /usr/bin/real-find
+              sudo tee /usr/bin/find <<EOF
+              #!/usr/bin/bash
+              [[ " \$* " != *" -exec $SKIP "* ]] || exit 0
+              exec /usr/bin/real-find "\$@"
+              EOF
+              sudo chmod 0755 /usr/bin/find
+            skip: /usr/bin/chown
+          # The same, without running chmod.
+          - case: runner files writable by a group
+            expected: "the runner's files can still be changed: /home/"
+            sabotage: *skip-find
+            skip: /usr/bin/chmod
+          # This find reports success but lists nothing.
+          - case: broken check of the runner's files
+            expected: could not check who can change the runner's files
+            sabotage: sudo ln -sf true /usr/bin/find
+          # This chattr reports success but does nothing.
+          - case: runner folder that can be moved
+            expected: "the runner's folders can still be moved: /home/runner/"
+            sabotage: sudo ln -sf true /usr/bin/chattr
+          # This chattr leaves out the folders in /opt.
+          - case: folder in /opt that can be moved
+            expected: "the runner's folders can still be moved: /opt/"
+            sabotage: |
+              sudo mv /usr/bin/chattr /usr/bin/real-chattr
+              sudo tee /usr/bin/chattr <<'EOF'
+              #!/usr/bin/bash
+              for argument; do
+                shift
+                [[ "$argument" == /opt/* ]] || set -- "$@" "$argument"
+              done
+              exec /usr/bin/real-chattr "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/chattr
+          # This lsattr reports success but lists nothing.
+          - case: broken check of the runner's folders
+            expected: could not check whether the runner's folders can be moved
+            sabotage: sudo ln -sf true /usr/bin/lsattr
+          - case: writable /home
+            expected: /home can still be changed
+            sabotage: sudo chmod o+w /home
+          - case: /home of the job's user
+            expected: /home can still be changed
+            sabotage: sudo chown runner /home && sudo chmod 0555 /home
+          # This readlink gives a folder that the script doesn't know how to protect.
+          - case: runner in another folder
+            expected: "the runner is in an unexpected folder: /srv/runner/bin/Runner.Worker"
+            sabotage: |
+              sudo mv /usr/bin/readlink /usr/bin/real-readlink
+              sudo tee /usr/bin/readlink <<'EOF'
+              #!/usr/bin/bash
+              echo /srv/runner/bin/Runner.Worker
+              EOF
+              sudo chmod 0755 /usr/bin/readlink
+          # The script looks at another program instead of Runner.Listener.
+          - case: listener in another folder
+            expected: Runner.Listener is not in the same folder as Runner.Worker
+            sabotage: sed -i 's|/proc/$listener/exe|/proc/self/exe|' actions/lockdown-runner/lockdown.sh
+          - case: runner started by another program
+            expected: "the runner was started by an unexpected program: /usr/"
+            sabotage: sed -i 's|^agent=.*PPid.*/exe")"|agent="$(readlink /proc/self/exe)"|' actions/lockdown-runner/lockdown.sh
+          - case: work folder in the runner's folder
+            expected: "the job's work folder is inside the runner's folder"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              sed -i "s|^set -euo pipefail|&\nRUNNER_TEMP='${program%/bin/*}/_work/_temp'|" actions/lockdown-runner/lockdown.sh
+          # A copy in the work folder, where the job's user can write.
+          - case: Node.js programs in another folder
+            expected: "the runner's Node.js programs are in an unexpected folder: /home/runner/work/_temp/externals"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              externals="${program%/bin/*}/externals"
+              cp -r "$externals/" "$RUNNER_TEMP/externals"
+              mv "$externals" "$externals-moved"
+              ln -s "$RUNNER_TEMP/externals" "$externals"
+          # The target is safe, but it isn't in a folder that root took over.
+          - case: link to another folder
+            expected: "the runner's folder has links to other places: /srv"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              ln -s /srv "${program%/bin/*}/externals/outside"
+          - case: link to the log folder
+            expected: "the runner's folder has links to other places: /home/runner/"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              ln -s "${program%/bin/*}/_diag" "${program%/bin/*}/externals/logs"
+          - case: mount program that runs as root
+            expected: fusermount3 still runs as root
+            sabotage: sed -i 's|chmod u-s|chmod u+s|' actions/lockdown-runner/lockdown.sh
+          # This mount command reports success but skips the folder named in the case.
+          - case: writable /usr
+            expected: /usr is still writable
+            sabotage: &skip-mount |
+              sudo mkdir -p "${CASE#writable }"
+              sudo mv /usr/bin/mount /usr/bin/real-mount
+              sudo tee /usr/bin/mount <<EOF
+              #!/usr/bin/bash
+              [[ "\${*: -1}" == "${CASE#writable }" ]] || exec /usr/bin/real-mount "\$@"
+              EOF
+              sudo chmod 0755 /usr/bin/mount
+          - case: writable /opt
+            expected: /opt is still writable
+            sabotage: *skip-mount
+          - case: writable /var/lib/gems
+            expected: /var/lib/gems is still writable
+            sabotage: *skip-mount
+          - case: leftover sudo
+            expected: sudo still works
+            sabotage: echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee /etc/sudoers.d/second-grant
+          # The rule works without a password, but listing the rules needs one.
+          - case: unlisted sudo
+            expected: sudo still works
+            sabotage: |
+              echo 'Defaults listpw=always' | sudo tee /etc/sudoers.d/second-grant
+              echo 'runner ALL=(ALL) NOPASSWD:/usr/bin/apt' | sudo tee -a /etc/sudoers.d/second-grant
+            after: sudo -n /usr/bin/apt --version
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Break one protection
+        env:
+          CASE: ${{ matrix.case }}
+          SKIP: ${{ matrix.skip }}
+        run: ${{ matrix.sabotage }} # zizmor: ignore[template-injection] fixed text from the matrix above
+
+      - name: The lockdown must fail for that reason
+        env:
+          EXPECTED: ${{ matrix.expected }}
+        run: |
+          if output="$(actions/lockdown-runner/lockdown.sh 2>&1)"; then
+            echo "::error::the lockdown passed with a protection missing"
+            exit 1
+          fi
+          echo "${output//::error/error}"
+          grep -qF "$EXPECTED" <<<"$output"
+
+      - name: Check what the failed lockdown left behind
+        if: matrix.after
+        run: ${{ matrix.after }} # zizmor: ignore[template-injection] fixed text from the matrix above
+
+  queued-connection:
+    name: Catches queued diagnostics connection (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # A paused runner can't accept the connection, so it waits in the queue.
+      - name: The lockdown must fail while a connection is waiting
+        run: |
+          worker="$(pgrep -x Runner.Worker)"
+          trap 'kill -CONT "$worker"' EXIT
+          kill -STOP "$worker"
+          status=0
+          python3 - /tmp/dotnet-diagnostic-"$worker"-*-socket &> "$RUNNER_TEMP/output" <<'EOF' || status=$?
+          import socket, subprocess, sys
+          connection = socket.socket(socket.AF_UNIX)
+          connection.connect(sys.argv[1])
+          sys.exit(subprocess.run(["actions/lockdown-runner/lockdown.sh"]).returncode)
+          EOF
+          kill -CONT "$worker"
+          output="$(<"$RUNNER_TEMP/output")"
+          echo "${output//::error/error}"
+          if [[ "$status" == 0 ]]; then
+            echo "::error::the lockdown passed with a connection waiting"
+            exit 1
+          fi
+          grep -qF "a process is already connected" <<<"$output"
+
+  report:
+    name: Report result on main
+    needs: [latch, action, weakened, stand-ins, action-fails, missing-protection, queued-connection]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write # Needed to open, comment on and close the failure issue
+    steps:
+      - name: Open an issue on failure, close it on success
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Lockdown self-test is failing on main
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # A job that times out counts as cancelled.
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          # No --app or --search here: those use GitHub's search, which can miss a recent issue.
+          issue="$(gh issue list --limit 200 --json number,title,author \
+            --jq 'map(select(.title == env.TITLE and .author.login == "app/github-actions"))[0].number // empty')"
+          if [[ "$FAILED" == false ]]; then
+            [[ -z "$issue" ]] || gh issue close "$issue" --comment "Passed again: $RUN_URL"
+          elif [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --assignee wgordon17 --body "The lockdown action may stop or fail to protect jobs that use it. A runner image change is the likely cause if nothing changed here. Failed run: $RUN_URL"
+          fi
