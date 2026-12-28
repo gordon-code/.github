@@ -105,28 +105,36 @@ found=0
 pgrep -u 0 -x 'dockerd|containerd|podman|buildkitd|crio' >/dev/null || found=$?
 ((found == 1)) || fail "a container daemon is still running"
 
-# The job's user owns the runner's files. Root takes them over, except the logs that
-# the runner writes during the job. A read-only mount wouldn't be enough: the runner's
-# links in /proc, such as its current folder, lead to the files without that mount.
+# The job's user owns the runner's files. A read-only mount wouldn't be enough: the
+# runner's links in /proc, such as its current folder, lead to the files without that mount.
+# So root takes them over, except the logs that the runner writes during the job.
 program="$(readlink "/proc/$worker/exe")" || fail "could not find the runner's files"
-[[ "$program" =~ ^(/home/[^/]+/[^/]+)/(.+/)?bin/Runner\.Worker$ ]] || fail "the runner is not in a home folder"
+[[ "$program" =~ ^(/home/[^/]+/[^/]+)/(.+/)?bin/Runner\.Worker$ ]] || fail "the runner is in an unexpected folder: $program"
 top="${BASH_REMATCH[1]}"
 runner="${program%/bin/*}"
-not_logs=("$top" -path "$runner/_diag" -prune -o)
-as_root /usr/bin/find "${not_logs[@]}" -exec /usr/bin/chown -h root:root {} + || fail "could not take over the runner's files"
-as_root /usr/bin/find "${not_logs[@]}" ! -type l -exec /usr/bin/chmod go-w {} + || fail "could not close the runner's files"
+trees=("$top")
+# The runner's Node.js programs. On some images this is a link to /opt, which gets read-only below.
+externals="$(readlink -f "$runner/externals")" || fail "could not find the runner's Node.js programs"
+case "$externals" in
+  "$top"/*) ;;
+  /opt/*) trees+=("$externals") ;;
+  *) fail "the runner's Node.js programs are in an unexpected folder: $externals" ;;
+esac
+# The user owns the folder above the top folder, so they could rename it and put another
+# one in its place. A folder with a mount on it can't be renamed.
+as_root /usr/bin/mount --bind "$top" "$top" || fail "could not keep $top in place"
+mountpoint -q "$top" || fail "$top can still be moved"
+[[ ! -O /home && ! -w /home ]] || fail "/home can still be changed"
+files=("${trees[@]}" -path "$runner/_diag" -prune -o)
+as_root /usr/bin/find "${files[@]}" -exec /usr/bin/chown -h root:root {} + || fail "could not take over the runner's files"
+as_root /usr/bin/find "${files[@]}" ! -type l -exec /usr/bin/chmod go-w {} + || fail "could not close the runner's files"
 # The same rule as for the programs above, for every file and folder.
-changeable="$(find "${not_logs[@]}" -printf '%M %u %p\n' | awk -v program="$program" '
+changeable="$(find "${files[@]}" -printf '%M %u %p\n' | awk -v program="$program" '
   $3 == program { listed = 1 }
   $2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/) { print $3 }
   END { exit !listed }
 ')" || fail "could not check who can change the runner's files"
 [[ -z "$changeable" ]] || fail "the runner's files can still be changed: ${changeable%%$'\n'*}"
-# The user owns the home folder, so they could still rename the top folder and put
-# another one in its place. A folder with a mount on it can't be renamed.
-as_root /usr/bin/mount --bind "$top" "$top" || fail "could not keep $top in place"
-mountpoint -q "$top" || fail "$top can still be moved"
-[[ ! -O /home && ! -w /home ]] || fail "the home folder can still be moved"
 
 # The images let everyone write to hundreds of thousands of files in /usr and /opt,
 # and to a few in /var/lib/gems.
@@ -140,11 +148,6 @@ for dir in "${folders[@]}"; do
   options="$(awk -v dir="$dir" '$5 == dir { options = $6 } END { print options }' /proc/self/mountinfo)"
   [[ ",$options," == *,ro,* ]] || fail "$dir is still writable"
 done
-
-# The checks above don't follow links, and on some images externals is a link to /opt.
-# The Node.js program that the runner starts is three levels down.
-changeable="$(find -L "$runner/bin" "$runner/externals" -maxdepth 3 -writable)" || fail "could not check the programs that the runner starts"
-[[ -z "$changeable" ]] || fail "programs that the runner starts can still be changed: ${changeable%%$'\n'*}"
 
 # Root lists the user's rules, because a failed listing by the user proves nothing.
 # shellcheck disable=SC2016 # bash -c expands it
