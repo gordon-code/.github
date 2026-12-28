@@ -15,8 +15,9 @@ fail() {
 # So everything that runs as root has a full path and is listed here.
 # The kernel runs /bin/false, for each crash.
 root_programs=(
-  /bin/false /usr/bin/bash /usr/bin/chmod /usr/bin/chown /usr/bin/env /usr/bin/mount
-  /usr/bin/sudo /usr/bin/systemctl /usr/bin/true /usr/bin/truncate /usr/sbin/sysctl
+  /bin/false /usr/bin/bash /usr/bin/chattr /usr/bin/chmod /usr/bin/chown /usr/bin/env
+  /usr/bin/find /usr/bin/mount /usr/bin/sudo /usr/bin/systemctl /usr/bin/true
+  /usr/bin/truncate /usr/sbin/sysctl
 )
 for program in "${root_programs[@]}"; do
   [[ -f "$program" && -x "$program" ]] || fail "$program is missing or not executable"
@@ -105,6 +106,72 @@ found=0
 pgrep -u 0 -x 'dockerd|containerd|podman|buildkitd|crio' >/dev/null || found=$?
 ((found == 1)) || fail "a container daemon is still running"
 
+# The job's user can write to the runner's files and to the agent that starts the runner.
+# A read-only mount wouldn't be enough: links in /proc, such as the runner's current folder,
+# lead to the files without that mount. So root takes the files over, except the logs that
+# the runner writes during the job.
+worker_program="$(readlink "/proc/$worker/exe")" || fail "could not find the runner's files"
+[[ "$worker_program" =~ ^(/home/[^/]+/[^/]+)/(.+/)?bin/Runner\.Worker$ ]] || fail "the runner is in an unexpected folder: $worker_program"
+top="${BASH_REMATCH[1]}"
+runner="${worker_program%/bin/*}"
+[[ "$(readlink "/proc/$listener/exe")" == "${worker_program%Worker}Listener" ]] || fail "Runner.Listener is not in the same folder as Runner.Worker"
+# The job couldn't go on if root took over its work folder.
+[[ "$RUNNER_TEMP" != "$top"/* ]] || fail "the job's work folder is inside the runner's folder"
+agent="$(readlink "/proc/$(awk '$1 == "PPid:" { print $2 }' "/proc/$listener/status")/exe")" || fail "could not find the program that started the runner"
+[[ "$agent" =~ ^/opt/[^/]+/[^/]+$ ]] || fail "the runner was started by an unexpected program: $agent"
+trees=("$top" "$agent")
+pinned=("$top" "${agent%/*}")
+# The runner's Node.js programs. On some images this is a link to a folder in /opt.
+externals="$(readlink -f "$runner/externals")" || fail "could not find the runner's Node.js programs"
+if [[ "$externals" =~ ^/opt/[^/]+/[^/]+$ ]]; then
+  trees+=("$externals")
+  pinned+=("${externals%/*}")
+elif [[ "$externals" != "$top"/* ]]; then
+  fail "the runner's Node.js programs are in an unexpected folder: $externals"
+fi
+skip_logs=(-path "$runner/_diag" -prune -o)
+as_root /usr/bin/find "${trees[@]}" "${skip_logs[@]}" -exec /usr/bin/chown -h root:root {} + || fail "could not take over the runner's files"
+as_root /usr/bin/find "${trees[@]}" "${skip_logs[@]}" ! -type l -exec /usr/bin/chmod go-w {} + || fail "could not close the runner's files"
+# The user can still write to the folders above these, so they could rename one and put
+# another in its place. Nobody can rename an immutable folder, or anything directly in it.
+as_root /usr/bin/chattr +i "${pinned[@]}" || fail "could not keep the runner's folders in place"
+movable="$(lsattr -d "${pinned[@]}" | awk -v folders="${#pinned[@]}" '
+  $1 !~ /i/ { print $2 }
+  END { exit NR != folders }
+')" || fail "could not check whether the runner's folders can be moved"
+[[ -z "$movable" ]] || fail "the runner's folders can still be moved: ${movable//$'\n'/, }"
+# The user could rename their own home folder, and with it the immutable folder inside,
+# if they could write to /home.
+[[ ! -O /home && ! -w /home ]] || fail "/home can still be changed"
+# The same rule as for the programs above, for every file and folder.
+changeable="$(find "${trees[@]}" "${skip_logs[@]}" -printf '%M %u %p\n' | awk -v program="$worker_program" '
+  $3 == program { listed = 1 }
+  $2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/) { print $3 }
+  END { exit !listed }
+')" || fail "could not check who can change the runner's files"
+[[ -z "$changeable" ]] || fail "the runner's files can still be changed: ${changeable%%$'\n'*}"
+# Files behind links are only safe in the folders that root took over, and not in the
+# log folder. Other runner versions beside this one can have links too, but the job
+# doesn't use them.
+outside="$(find "$runner" "$externals" "${skip_logs[@]}" -type l -exec readlink -m {} + |
+  awk -v top="$top/" -v externals="$externals/" -v logs="$runner/_diag/" '
+    { target = $0 "/" }
+    index(target, logs) == 1 || (index(target, top) != 1 && index(target, externals) != 1)
+')" || fail "could not check the links in the runner's folder"
+[[ -z "$outside" ]] || fail "the runner's folder has links to other places: ${outside%%$'\n'*}"
+
+# These can run as root for every user, to mount something on a folder that the user can
+# write to. The home folder above the runner is such a folder, and a mount on it would
+# cover the runner's folder. fusermount is a link to fusermount3, unless the older fuse
+# package is installed. mount, umount and mount.cifs can run as root too, but let users
+# mount only what /etc/fstab allows.
+for name in fusermount3 fusermount ntfs-3g; do
+  helper="/usr/bin/$name"
+  [[ -e "$helper" ]] || continue
+  as_root /usr/bin/chmod u-s "$helper" || fail "could not turn off mounts through $name"
+  [[ ! -u "$helper" ]] || fail "$name still runs as root"
+done
+
 # The images let everyone write to hundreds of thousands of files in /usr and /opt,
 # and to a few in /var/lib/gems.
 # Changing all their permissions takes minutes; a read-only mount takes no time.
@@ -123,4 +190,4 @@ done
 rules="$(as_root /usr/bin/bash -c '/usr/bin/truncate -s 0 /etc/sudoers.d/runner; /usr/bin/sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
 [[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to system folders and sudo are closed."
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's program files and to system folders, root rights of the FUSE mount programs, and sudo are closed."
