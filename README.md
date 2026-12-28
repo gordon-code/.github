@@ -32,7 +32,7 @@ steps:
 
 Pin it to a full commit SHA. It has no inputs.
 
-It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners. When no containers are running, it takes up to 2 seconds on 26.04, and usually 3 to 10 seconds on 24.04, sometimes longer. It does not support `ubuntu-slim`, which runs in a container. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
+It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners. When no containers are running, it takes up to 2 seconds on 26.04, and usually 3 to 10 seconds on 24.04, sometimes longer. It only works on GitHub-hosted Linux runners, and not on `ubuntu-slim`, which runs in a container. On a self-hosted runner it stops the job, because the runner's files are in other places, and the changes it made before that stay on the machine.
 
 ### What it does
 
@@ -42,8 +42,8 @@ It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` r
 | Turns off core dumps | Crashing a process no longer leaves a readable copy of its memory. |
 | Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
 | Stops Docker, containerd and Podman's root service | Docker no longer works, through any address or any connection already open. It would otherwise give root. |
-| Gives the runner's own files and the program that starts the runner to root, and makes their folders immutable | The rest of the job can't change the programs that run it, or put others in their place. The images let the job's user write to them. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
-| Makes `/usr`, `/opt` and `/var/lib/gems` read-only | The rest of the job can't add or change anything there. The images let every user write to hundreds of thousands of files and folders there, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
+| Gives the runner's own files and the program that starts the runner to root, and locks their folders in place | The rest of the job can't change the programs that run it, or put others in their place. The images let the job's user write to them. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
+| Makes `/usr`, `/opt` and `/var/lib/gems` read-only | The rest of the job can't add or change anything there, except in files that are already open. The images let every user write to hundreds of thousands of files and folders there, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
 | Empties `/etc/sudoers.d/runner` | `sudo` no longer works. |
 
 For the runner's own files, the program that starts it, `/usr` and `/opt`, the self-test shows that the write access existed and is gone. For `/var/lib/gems`, where Ubuntu 24.04 leaves a few files writable, it shows that a writable folder added by the test is closed. It doesn't show whether that access could have been used to get root.
@@ -62,7 +62,7 @@ It checks each change and fails the job unless it can tell that the change worke
 - **Publishing identity.** A job with `id-token: write` lets any of its steps get an identity token. Build and publish in separate jobs instead.
 - **Outgoing connections.** It doesn't limit them.
 - **Other root services.** The action stops only the container services above. It fails if a root process named `dockerd`, `containerd`, `podman`, `buildkitd` or `crio` is still running, but it can't recognize other programs that give root access. It doesn't change the user's groups either.
-- **The runner's other files.** Its logs, its work folder with the downloaded actions, and its temporary files still belong to the job's user, because the runner and the steps write there. The runner's processes run as that user too, so later steps can stop them.
+- **The runner's other files.** Its logs, including one in `/opt` that is open during the job, its work folder with the downloaded actions, and its temporary files still belong to the job's user, because the runner and the steps write there. The runner's processes run as that user too, so later steps can stop them.
 - **Code that gets root back.** Some tools give root back. The Nix installer does so unless `trust-runner-user` is `false`. Root can still reach memory, for example by turning core dumps on again, and can undo the protection of the runner's files and the read-only folders.
 
 So it blocks scripts that look for secrets by opening the runner's memory in `/proc`. It does not stop code written to get around it. For that, keep the secret in a separate job.
@@ -85,11 +85,11 @@ Do this before it, or install into the home folder. For npm, set `NPM_CONFIG_PRE
 
 Disks and other mounts below these folders disappear from view. Mount them somewhere else.
 
-Don't use it in a job with `services:` or `container:`. It stops the service containers, and it can't run inside a job container.
+Don't use it in a job with `services:` or `container:`. It stops the service containers, and it can't run inside a job container. Don't use it in a job with `snapshot:` either, because the custom image could keep its changes.
 
 ### Remove it
 
-Delete the step or revert the commit that added it. Each GitHub-hosted job gets a new machine, so nothing carries over.
+Delete the step or revert the commit that added it. Each GitHub-hosted job gets a new machine, so nothing carries over, unless a job saved its machine as a custom image.
 
 ## Working on this repo
 

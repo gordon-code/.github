@@ -140,7 +140,8 @@ movable="$(lsattr -d "${pinned[@]}" | awk -v folders="${#pinned[@]}" '
   END { exit NR != folders }
 ')" || fail "could not check whether the runner's folders can be moved"
 [[ -z "$movable" ]] || fail "the runner's folders can still be moved: ${movable//$'\n'/, }"
-# The user's home folder isn't immutable, so the user must not be able to rename it.
+# The user could rename their own home folder, and with it the immutable folder inside,
+# if they could write to /home.
 [[ ! -O /home && ! -w /home ]] || fail "/home can still be changed"
 # The same rule as for the programs above, for every file and folder.
 changeable="$(find "${trees[@]}" "${skip_logs[@]}" -printf '%M %u %p\n' | awk -v program="$worker_program" '

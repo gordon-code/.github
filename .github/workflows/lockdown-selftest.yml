@@ -183,7 +183,9 @@ jobs:
             grep "Read-only file system" "$RUNNER_TEMP/touch.log"
           done
 
-          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "/proc/$(pgrep -x Runner.Worker)/cwd"; do
+          cwd="/proc/$(pgrep -x Runner.Worker)/cwd"
+          [[ "$(readlink "$cwd")" == "$RUNNER/bin" ]]
+          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "$cwd"; do
             must_fail touch "$path/new-file" 2> "$RUNNER_TEMP/touch.log"
             grep -E "Permission denied|Operation not permitted|Read-only file system" "$RUNNER_TEMP/touch.log"
           done
@@ -515,7 +517,7 @@ jobs:
           - case: runner files of the job's user
             expected: "the runner's files can still be changed: /home/"
             sabotage: &skip-find |
-              # Gives chmod something to close on every image. The case without chown doesn't need it.
+              # Gives chmod a file to close on every image.
               chmod g+w "$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               sudo mv /usr/bin/find /usr/bin/real-find
               sudo tee /usr/bin/find <<EOF
