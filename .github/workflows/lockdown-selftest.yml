@@ -554,7 +554,7 @@ jobs:
               mv "$externals" "$externals-moved"
               ln -s "$RUNNER_TEMP/externals" "$externals"
           - case: link to a writable folder
-            expected: "the runner's folders lead to files that can still be changed: /"
+            expected: "the runner's folder leads to files that can still be changed: /"
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               ln -s "$RUNNER_TEMP" "${program%/bin/*}/externals/outside"
