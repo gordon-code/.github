@@ -114,7 +114,7 @@ jobs:
           test -u /usr/bin/fusermount3
           # On ubuntu-24.04, ntfs-3g doesn't have this bit.
           if [[ "$(lsb_release -rs)" == 26.04 ]]; then test -u /usr/bin/ntfs-3g; fi
-          echo "Mount programs run as root for every user"
+          echo "FUSE mount programs run as root for every user"
           printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 
       # A read-only mount on /usr alone would leave the mount inside it writable.
@@ -128,7 +128,7 @@ jobs:
 
       - name: Add the mount program of the older fuse package
         run: |
-          sudo rm /usr/bin/fusermount
+          sudo rm -f /usr/bin/fusermount
           sudo cp /usr/bin/fusermount3 /usr/bin/fusermount
           sudo chmod 4755 /usr/bin/fusermount
           test -u /usr/bin/fusermount
@@ -425,7 +425,7 @@ jobs:
           - Node.js programs in another folder
           - link to another folder
           - link to the log folder
-          - mount program that runs as root
+          - FUSE mount program that runs as root
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -623,7 +623,7 @@ jobs:
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               ln -s "${program%/bin/*}/_diag" "${program%/bin/*}/externals/logs"
-          - case: mount program that runs as root
+          - case: FUSE mount program that runs as root
             expected: fusermount3 still runs as root
             sabotage: sed -i 's|chmod u-s|chmod u+s|' actions/lockdown-runner/lockdown.sh
           # This mount command reports success but skips the folder named in the case.
