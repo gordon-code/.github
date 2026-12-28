@@ -120,8 +120,8 @@ case "$externals" in
   /opt/*) trees+=("$externals") ;;
   *) fail "the runner's Node.js programs are in an unexpected folder: $externals" ;;
 esac
-# The user owns the folder above the top folder, so they could rename it and put another
-# one in its place. A folder with a mount on it can't be renamed.
+# The user owns the folder above the top folder, so they could rename the top folder and
+# put another one in its place. A folder with a mount on it can't be renamed.
 as_root /usr/bin/mount --bind "$top" "$top" || fail "could not keep $top in place"
 mountpoint -q "$top" || fail "$top can still be moved"
 [[ ! -O /home && ! -w /home ]] || fail "/home can still be changed"
@@ -150,7 +150,7 @@ for dir in "${folders[@]}"; do
 done
 
 # The runner's folders could have links to files elsewhere, so this check follows links.
-changeable="$(find -L "${files[@]}" -writable -print)" || fail "could not check the links in the runner's folders"
+changeable="$(find -L "${files[@]}" \( -writable -o ! -user root \) -print)" || fail "could not check the links in the runner's folders"
 [[ -z "$changeable" ]] || fail "the runner's folders lead to files that can still be changed: ${changeable%%$'\n'*}"
 
 # Root lists the user's rules, because a failed listing by the user proves nothing.
