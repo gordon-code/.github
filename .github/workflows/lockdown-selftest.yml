@@ -199,6 +199,7 @@ jobs:
           # The user owns the folder above this one, so only the immutable flag keeps it there.
           must_fail mv "$TOP" "$TOP-moved" 2> "$RUNNER_TEMP/mv.log"
           grep "Operation not permitted" "$RUNNER_TEMP/mv.log"
+          # Moving a folder in /opt would fail because of the read-only mount, flag or not.
           for file in "$EXTERNALS" "$AGENT"; do
             [[ "$file" != /opt/* ]] || lsattr -d "$(dirname "$file")" | grep -E '^[^ ]*i'
           done
@@ -396,6 +397,7 @@ jobs:
           - broken check of the runner's files
           - runner folder that can be moved
           - folder in /opt that can be moved
+          - broken check of the runner's folders
           - writable /home
           - /home of the job's user
           - runner in another folder
@@ -513,7 +515,7 @@ jobs:
           - case: runner files of the job's user
             expected: "the runner's files can still be changed: /home/"
             sabotage: &skip-find |
-              # For the next case, so that there is something to close on every image.
+              # Gives chmod something to close on every image. The case without chown doesn't need it.
               chmod g+w "$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               sudo mv /usr/bin/find /usr/bin/real-find
               sudo tee /usr/bin/find <<EOF
@@ -550,6 +552,10 @@ jobs:
               exec /usr/bin/real-chattr "$@"
               EOF
               sudo chmod 0755 /usr/bin/chattr
+          # This lsattr reports success but lists nothing.
+          - case: broken check of the runner's folders
+            expected: could not check whether the runner's folders can be moved
+            sabotage: sudo ln -sf true /usr/bin/lsattr
           - case: writable /home
             expected: /home can still be changed
             sabotage: sudo chmod o+w /home

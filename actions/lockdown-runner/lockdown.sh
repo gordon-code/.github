@@ -149,8 +149,9 @@ changeable="$(find "${trees[@]}" "${skip_logs[@]}" -printf '%M %u %p\n' | awk -v
   END { exit !listed }
 ')" || fail "could not check who can change the runner's files"
 [[ -z "$changeable" ]] || fail "the runner's files can still be changed: ${changeable%%$'\n'*}"
-# Files behind links are only safe in the folders that root took over. Other runner
-# versions beside this one can have links too, but the job doesn't use them.
+# Files behind links are only safe in the folders that root took over, and not in the
+# log folder. Other runner versions beside this one can have links too, but the job
+# doesn't use them.
 outside="$(find "$runner" "$externals" "${skip_logs[@]}" -type l -exec readlink -m {} + |
   awk -v top="$top/" -v externals="$externals/" -v logs="$runner/_diag/" '
     { target = $0 "/" }
