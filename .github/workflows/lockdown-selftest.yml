@@ -98,6 +98,14 @@ jobs:
           done
           echo "This user can write to the system folders"
 
+          # The runner's current folder is bin. This link leads there past any later mount.
+          program="$(readlink "/proc/$worker/exe")"
+          runner="${program%/bin/*}"
+          for path in "$(dirname "$runner")" "$runner" "$runner"/{bin,bin/Runner.Worker.dll,externals/,externals/node24/bin/node} "/proc/$worker/cwd/"; do
+            test -w "$path"
+          done
+          echo "This user can write to the runner's own files in $runner"
+
       # A read-only mount on /usr alone would leave the mount inside it writable.
       - name: Add more writable system folders
         run: |
@@ -169,6 +177,30 @@ jobs:
             grep "Read-only file system" "$RUNNER_TEMP/touch.log"
           done
 
+          worker="$(pgrep -x Runner.Worker)"
+          program="$(readlink "/proc/$worker/exe")"
+          runner="${program%/bin/*}"
+          for path in "$runner"/{new-file,bin/new-file,bin/Runner.Worker.dll} "/proc/$worker/cwd/"{new-file,Runner.Worker.dll}; do
+            must_fail touch "$path" 2> "$RUNNER_TEMP/touch.log"
+            grep "Permission denied" "$RUNNER_TEMP/touch.log"
+          done
+          # On ubuntu-24.04 these are in /opt, which is read-only.
+          for path in "$runner"/externals/{new-file,node24/bin/node}; do
+            must_fail touch "$path" 2> "$RUNNER_TEMP/touch.log"
+            grep -E "Permission denied|Read-only file system" "$RUNNER_TEMP/touch.log"
+          done
+          # The user owns the home folder, so only the mount keeps the top folder there.
+          dir="$runner"
+          while [[ "$(dirname "$dir")" != "$HOME" ]]; do
+            must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
+            grep "Permission denied" "$RUNNER_TEMP/mv.log"
+            dir="$(dirname "$dir")"
+          done
+          must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
+          grep "Device or resource busy" "$RUNNER_TEMP/mv.log"
+          touch "$runner"/_diag/{,pages/,blocks/}new-file
+          rm "$runner"/_diag/{,pages/,blocks/}new-file
+
           cp /usr/bin/python3 "$RUNNER_TEMP/crash-after"
           "$RUNNER_TEMP/crash-after" -c 'import os; os.abort()' || true
           sleep 10
@@ -203,9 +235,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     env:
-      ROOT_PROGRAMS: bash chmod chown env false mount sudo sysctl systemctl true truncate
+      ROOT_PROGRAMS: bash chmod chown env false find mount sudo sysctl systemctl true truncate
       # The script finds these by name. It sets PATH once for all of them, so the list doesn't have to be complete.
-      USER_PROGRAMS: awk grep id namei pgrep stat uname
+      USER_PROGRAMS: awk grep id mountpoint namei pgrep readlink stat uname
     # Once the stand-ins are in place, steps would find them first too, so they need full paths.
     defaults:
       run:
@@ -355,6 +387,12 @@ jobs:
           - moved diagnostics socket
           - diagnostics symlink
           - missing pipes
+          - runner files of the job's user
+          - runner files writable by a group
+          - broken check of the runner's files
+          - runner folder that can be moved
+          - home folder that can be moved
+          - writable runner program behind a link
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -459,6 +497,46 @@ jobs:
           - case: missing pipes
             expected: diagnostics files are not in /tmp
             sabotage: rm /tmp/clr-debug-pipe-*
+          # This find command does its searches but reports success without running chown.
+          - case: runner files of the job's user
+            expected: "the runner's files can still be changed: /home/"
+            sabotage: &skip-find |
+              chmod g+w "$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              sudo mv /usr/bin/find /usr/bin/real-find
+              sudo tee /usr/bin/find <<EOF
+              #!/usr/bin/bash
+              [[ " \$* " != *" -exec $SKIP "* ]] || exit 0
+              exec /usr/bin/real-find "\$@"
+              EOF
+              sudo chmod 0755 /usr/bin/find
+            skip: /usr/bin/chown
+          # The same, without running chmod.
+          - case: runner files writable by a group
+            expected: "the runner's files can still be changed: /home/"
+            sabotage: *skip-find
+            skip: /usr/bin/chmod
+          # This find reports success but lists nothing.
+          - case: broken check of the runner's files
+            expected: could not check who can change the runner's files
+            sabotage: sudo ln -sf true /usr/bin/find
+          # This mount command reports success but skips the runner's folder.
+          - case: runner folder that can be moved
+            expected: can still be moved
+            sabotage: |
+              sudo mv /usr/bin/mount /usr/bin/real-mount
+              sudo tee /usr/bin/mount <<'EOF'
+              #!/usr/bin/bash
+              [[ "${*: -1}" == /home/* ]] || exec /usr/bin/real-mount "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/mount
+          - case: home folder that can be moved
+            expected: the home folder can still be moved
+            sabotage: sudo chmod o+w /home
+          - case: writable runner program behind a link
+            expected: programs that the runner starts can still be changed
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              ln -s "$RUNNER_TEMP" "${program%/bin/*}/externals/outside"
           # This mount command reports success but skips the folder named in the case.
           - case: writable /usr
             expected: /usr is still writable
@@ -494,6 +572,7 @@ jobs:
       - name: Break one protection
         env:
           CASE: ${{ matrix.case }}
+          SKIP: ${{ matrix.skip }}
         run: ${{ matrix.sabotage }} # zizmor: ignore[template-injection] fixed text from the matrix above
 
       - name: The lockdown must fail for that reason
