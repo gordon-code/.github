@@ -1,0 +1,126 @@
+name: Runner files probe
+
+on:
+  push:
+    branches: [chore/runner-files-probe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Reads permissions, mounts and open files, then makes the runner's folder read-only and checks that the job goes on.
+jobs:
+  probe:
+    name: Probe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-24.04-arm, ubuntu-26.04-arm]
+    steps:
+      - name: Where the runner's files are
+        run: |
+          touch "$RUNNER_TEMP/marker"
+          env | grep -E '^(RUNNER|GITHUB)_[A-Z_]*(TEMP|WORKSPACE|CACHE|DIR|PATH|ENV)=' | sort
+          for name in Runner.Listener Runner.Worker; do
+            pid="$(pgrep -x "$name")"
+            echo "$name $pid exe=$(sudo readlink "/proc/$pid/exe") cwd=$(sudo readlink "/proc/$pid/cwd") mnt=$(sudo readlink "/proc/$pid/ns/mnt") own=$(readlink /proc/self/ns/mnt)"
+          done
+          exe="$(sudo readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+          root="${exe%/bin/*}"
+          echo "ROOT=$root" >> "$GITHUB_ENV"
+          namei -l "$root/bin"
+          ls -la /home/runner "$root" "$root/externals/" "$root/_diag/"
+          ls -la "$(dirname "$root")"
+          readlink -f "$root/externals" "$root/bin"
+          echo "Links in the folder that lead out of it:"
+          find "$root" -type l -printf '%p -> %l\n' | grep -E -- '-> /' | head -n 20 || true
+          echo "Not owned by the user:"
+          find "$root" ! -user "$(id -un)" | head -n 20
+          find "$root" | wc -l
+          findmnt -T "$root" -o TARGET,SOURCE,FSTYPE,OPTIONS
+
+      - name: Who holds something there
+        run: |
+          for proc in /proc/[0-9]*; do
+            for link in "$proc/cwd" "$proc/root" "$proc"/exe; do
+              target="$(sudo readlink "$link" 2>/dev/null)" || continue
+              case "$target" in
+                /home/runner/*) echo "$(<"$proc/comm") $link -> $target; user can follow: $(readlink "$link" 2>/dev/null || echo no)" ;;
+              esac
+            done
+            sudo find "$proc/fd" -lname '/home/runner/*' -printf "%p -> %l\n" 2>/dev/null || true
+          done
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: What changed in the runner's folder since the job started
+        run: |
+          find "$ROOT" -newer "$RUNNER_TEMP/marker" -printf '%y %p\n'
+
+      - name: Make the runner's top folder read-only except its logs
+        run: |
+          top="$ROOT"
+          while [[ -w "$(dirname "$(dirname "$top")")" || -O "$(dirname "$(dirname "$top")")" ]]; do top="$(dirname "$top")"; done
+          echo "top=$top"
+          stat -c '%A %U %n' / /home /home/runner
+          test -w "$ROOT/bin"
+          test -w "$ROOT/bin/Runner.Worker.dll"
+          sudo mount --bind -o ro "$top" "$top"
+          sudo mount --bind -o rw "$ROOT/_diag" "$ROOT/_diag"
+          grep -F "$top" /proc/self/mountinfo
+          if ! touch "$ROOT/_diag/probe"; then
+            sudo mount -o remount,bind,rw "$ROOT/_diag"
+            grep -F "$top" /proc/self/mountinfo
+            touch "$ROOT/_diag/probe"
+          fi
+          rm "$ROOT/_diag/probe"
+          for dir in "$ROOT" "$ROOT/bin" "$ROOT/externals" "$top"; do
+            if touch "$dir/new-file"; then echo "::error::$dir is writable"; fi
+          done
+          if mv "$top" "$top-moved"; then echo "::error::moved $top"; fi
+          if mv "$ROOT" "$ROOT-moved"; then echo "::error::moved $ROOT"; fi
+          if mv "$ROOT/_diag" "$ROOT/diag-moved"; then echo "::error::moved _diag"; fi
+          echo "marker" > "$RUNNER_TEMP/marker2"
+
+      - name: Can the user follow the runner's own links to the folder
+        run: |
+          for name in Runner.Listener Runner.Worker hosted-compute-; do
+            for pid in $(pgrep -x "$name"); do
+              for link in cwd root exe; do
+                echo "$name $link: user: $(readlink "/proc/$pid/$link" 2>&1 || echo refused); root: $(sudo readlink "/proc/$pid/$link")"
+              done
+              ls "/proc/$pid/fd" 2>&1 | head -n 2
+            done
+          done
+
+      - name: Write a file to cache
+        run: mkdir cached && date > cached/file
+
+      - uses: actions/cache/save@v6.1.0
+        with:
+          path: cached
+          key: runner-files-probe-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - run: rm -r cached
+
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: cached
+          key: runner-files-probe-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+      - name: What the runner wrote after it
+        run: |
+          find "$ROOT" -newer "$RUNNER_TEMP/marker2" -printf '%y %p\n'
+          grep -hiE 'read-only|denied|UnauthorizedAccess|IOException' "$ROOT"/_diag/*.log | cut -c1-300 | head -n 20 || true
