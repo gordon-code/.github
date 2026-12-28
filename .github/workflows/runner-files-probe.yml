@@ -337,6 +337,14 @@ jobs:
           git diff --stat
           git diff | grep '^[+-]' || true
           time "$script"
+          worker="$(pgrep -x Runner.Worker)"
+          program="$(readlink "/proc/$worker/exe")"
+          runner="${program%/bin/*}"
+          top="$(cut -d/ -f1-4 <<<"$runner")"
+          for path in "$top" "$runner" "$runner"/{bin,bin/Runner.Worker.dll,externals/,externals/node24/bin/node,_diag} "/proc/$worker/cwd/" "/proc/$worker/cwd/Runner.Worker.dll"; do
+            if [[ -w "$path" ]]; then echo "STATE writable: $path"; else echo "STATE closed: $path"; fi
+          done
+          if mountpoint -q "$top"; then echo "STATE held in place: $top"; else echo "STATE movable: $top"; fi
 
       - name: Everything is closed after it
         run: |

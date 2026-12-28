@@ -109,7 +109,7 @@ pgrep -u 0 -x 'dockerd|containerd|podman|buildkitd|crio' >/dev/null || found=$?
 # the runner writes during the job. A read-only mount wouldn't be enough: the runner's
 # links in /proc, such as its current folder, lead to the files without that mount.
 program="$(readlink "/proc/$worker/exe")" || fail "could not find the runner's files"
-[[ "$program" =~ ^(/home/[^/]+/[^/]+)(/.+)?/bin/Runner\.Worker$ ]] || fail "the runner is not in a home folder"
+[[ "$program" =~ ^(/home/[^/]+/[^/]+)/(.+/)?bin/Runner\.Worker$ ]] || fail "the runner is not in a home folder"
 top="${BASH_REMATCH[1]}"
 runner="${program%/bin/*}"
 not_logs=("$top" -path "$runner/_diag" -prune -o)
@@ -141,8 +141,9 @@ for dir in "${folders[@]}"; do
   [[ ",$options," == *,ro,* ]] || fail "$dir is still writable"
 done
 
-# Follows links, because on some images externals, with the runner's Node.js, is in /opt.
-changeable="$(find -L "$runner/bin" "$runner/externals" -writable)" || fail "could not check the programs that the runner starts"
+# The checks above don't follow links, and on some images externals is a link to /opt.
+# The runner starts externals/node*/bin/node, so three levels are enough.
+changeable="$(find -L "$runner/bin" "$runner/externals" -maxdepth 3 -writable)" || fail "could not check the programs that the runner starts"
 [[ -z "$changeable" ]] || fail "programs that the runner starts can still be changed: ${changeable%%$'\n'*}"
 
 # Root lists the user's rules, because a failed listing by the user proves nothing.
