@@ -42,11 +42,11 @@ It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` r
 | Turns off core dumps | Crashing a process no longer leaves a readable copy of its memory. |
 | Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
 | Stops Docker, containerd and Podman's root service | Docker no longer works, through any address or any connection already open. It would otherwise give root. |
-| Gives the runner's own files to root and makes their folder immutable | The rest of the job can't change the programs that run it, or put another folder in their place. The images give these files to the job's user. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
+| Gives the runner's own files and the program that starts the runner to root, and makes their folders immutable | The rest of the job can't change the programs that run it, or put others in their place. The images let the job's user write to them. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
 | Makes `/usr`, `/opt` and `/var/lib/gems` read-only | The rest of the job can't add or change anything there. The images let every user write to hundreds of thousands of files and folders there, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
 | Empties `/etc/sudoers.d/runner` | `sudo` no longer works. |
 
-For the runner's own files, `/usr` and `/opt`, the self-test shows that the write access existed and is gone. For `/var/lib/gems`, where Ubuntu 24.04 leaves a few files writable, it shows that a writable folder added by the test is closed. It doesn't show whether that access could have been used to get root.
+For the runner's own files, the program that starts it, `/usr` and `/opt`, the self-test shows that the write access existed and is gone. For `/var/lib/gems`, where Ubuntu 24.04 leaves a few files writable, it shows that a writable folder added by the test is closed. It doesn't show whether that access could have been used to get root.
 
 Programs that the action runs as root are called by their full path. `sudo` otherwise looks in `/usr/local/bin`, where the images let every user write, before `/usr/bin`, so an earlier step's program with the same name would run instead. The job fails if one of these programs is missing, or if it or a folder on the way to it isn't owned by root or is writable by a group or everyone.
 

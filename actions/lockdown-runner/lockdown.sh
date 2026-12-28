@@ -106,17 +106,21 @@ found=0
 pgrep -u 0 -x 'dockerd|containerd|podman|buildkitd|crio' >/dev/null || found=$?
 ((found == 1)) || fail "a container daemon is still running"
 
-# The job's user owns the runner's files. A read-only mount wouldn't be enough: the
-# runner's links in /proc, such as its current folder, lead to the files without that mount.
-# So root takes them over, except the logs that the runner writes during the job.
-program="$(readlink "/proc/$worker/exe")" || fail "could not find the runner's files"
-[[ "$program" =~ ^(/home/[^/]+/[^/]+)/(.+/)?bin/Runner\.Worker$ ]] || fail "the runner is in an unexpected folder: $program"
+# The job's user can write to the runner's files and to the agent that starts the runner.
+# A read-only mount wouldn't be enough: links in /proc, such as the runner's current folder,
+# lead to the files without that mount. So root takes the files over, except the logs that
+# the runner writes during the job.
+worker_program="$(readlink "/proc/$worker/exe")" || fail "could not find the runner's files"
+[[ "$worker_program" =~ ^(/home/[^/]+/[^/]+)/(.+/)?bin/Runner\.Worker$ ]] || fail "the runner is in an unexpected folder: $worker_program"
 top="${BASH_REMATCH[1]}"
-runner="${program%/bin/*}"
-[[ "$(readlink "/proc/$listener/exe")" == "${program%Worker}Listener" ]] || fail "Runner.Listener is not in the same folder as Runner.Worker"
+runner="${worker_program%/bin/*}"
+[[ "$(readlink "/proc/$listener/exe")" == "${worker_program%Worker}Listener" ]] || fail "Runner.Listener is not in the same folder as Runner.Worker"
+# The job couldn't go on if root took over its work folder.
 [[ "$RUNNER_TEMP" != "$top"/* ]] || fail "the job's work folder is inside the runner's folder"
-trees=("$top")
-pinned=("$top")
+agent="$(readlink "/proc/$(awk '$1 == "PPid:" { print $2 }' "/proc/$listener/status")/exe")" || fail "could not find the program that started the runner"
+[[ "$agent" =~ ^/opt/[^/]+/[^/]+$ ]] || fail "the runner was started by an unexpected program: $agent"
+trees=("$top" "$agent")
+pinned=("$top" "${agent%/*}")
 # The runner's Node.js programs. On some images this is a link to a folder in /opt.
 externals="$(readlink -f "$runner/externals")" || fail "could not find the runner's Node.js programs"
 if [[ "$externals" =~ ^/opt/[^/]+/[^/]+$ ]]; then
@@ -125,23 +129,29 @@ if [[ "$externals" =~ ^/opt/[^/]+/[^/]+$ ]]; then
 elif [[ "$externals" != "$top"/* ]]; then
   fail "the runner's Node.js programs are in an unexpected folder: $externals"
 fi
-not_logs=(-path "$runner/_diag" -prune -o)
-as_root /usr/bin/find "${trees[@]}" "${not_logs[@]}" -exec /usr/bin/chown -h root:root {} + || fail "could not take over the runner's files"
-as_root /usr/bin/find "${trees[@]}" "${not_logs[@]}" ! -type l -exec /usr/bin/chmod go-w {} + || fail "could not close the runner's files"
+skip_logs=(-path "$runner/_diag" -prune -o)
+as_root /usr/bin/find "${trees[@]}" "${skip_logs[@]}" -exec /usr/bin/chown -h root:root {} + || fail "could not take over the runner's files"
+as_root /usr/bin/find "${trees[@]}" "${skip_logs[@]}" ! -type l -exec /usr/bin/chmod go-w {} + || fail "could not close the runner's files"
 # The user can still write to the folders above these, so they could rename one and put
 # another in its place. Nobody can rename an immutable folder, or anything directly in it.
-as_root /usr/bin/chattr +i "${pinned[@]}" || fail "could not keep the runner's folder in place"
-lsattr -d "${pinned[@]}" | awk -v folders="${#pinned[@]}" '$1 ~ /i/ { held++ } END { exit held != folders }' || fail "the runner's folder can still be moved"
+as_root /usr/bin/chattr +i "${pinned[@]}" || fail "could not keep the runner's folders in place"
+movable="$(lsattr -d "${pinned[@]}" | awk -v folders="${#pinned[@]}" '
+  $1 !~ /i/ { print $2 }
+  END { exit NR != folders }
+')" || fail "could not check whether the runner's folders can be moved"
+[[ -z "$movable" ]] || fail "the runner's folders can still be moved: ${movable//$'\n'/, }"
+# The user's home folder isn't immutable, so nobody else may be able to rename it either.
 [[ ! -O /home && ! -w /home ]] || fail "/home can still be changed"
 # The same rule as for the programs above, for every file and folder.
-changeable="$(find "${trees[@]}" "${not_logs[@]}" -printf '%M %u %p\n' | awk -v program="$program" '
+changeable="$(find "${trees[@]}" "${skip_logs[@]}" -printf '%M %u %p\n' | awk -v program="$worker_program" '
   $3 == program { listed = 1 }
   $2 != "root" || ($1 !~ /^l/ && $1 ~ /^.(....w|.......w)/) { print $3 }
   END { exit !listed }
 ')" || fail "could not check who can change the runner's files"
 [[ -z "$changeable" ]] || fail "the runner's files can still be changed: ${changeable%%$'\n'*}"
-# Files behind links are only safe in the folders that root took over.
-outside="$(find "$runner" "$externals" "${not_logs[@]}" -type l -exec readlink -m {} + |
+# Files behind links are only safe in the folders that root took over. Other runner
+# versions beside this one can have links too, but the job doesn't use them.
+outside="$(find "$runner" "$externals" "${skip_logs[@]}" -type l -exec readlink -m {} + |
   awk -v top="$top/" -v externals="$externals/" -v logs="$runner/_diag/" '
     { target = $0 "/" }
     index(target, logs) == 1 || (index(target, top) != 1 && index(target, externals) != 1)
