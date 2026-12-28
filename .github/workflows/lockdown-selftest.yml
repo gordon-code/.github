@@ -110,6 +110,9 @@ jobs:
             test -w "$path"
           done
           echo "This user can write to the runner's own files in $runner and $externals, and to $agent"
+
+          test -u /usr/bin/fusermount3
+          echo "This user can make FUSE mounts"
           printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 
       # A read-only mount on /usr alone would leave the mount inside it writable.
@@ -191,7 +194,10 @@ jobs:
           done
           # Owner and mode, because the read-only mount on /opt would hide them from a write.
           changeable="$(find "$TOP" "$EXTERNALS" "$AGENT" -path "$RUNNER/_diag" -prune -o \( ! -user root -o ! -type l -perm /022 \) -print)"
+          echo "$changeable"
           [[ -z "$changeable" ]]
+          must_fail test -u /usr/bin/fusermount3
+          must_fail test -u /usr/bin/ntfs-3g
           dir="$RUNNER"
           while [[ "$dir" != "$TOP" ]]; do
             must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
@@ -409,6 +415,7 @@ jobs:
           - Node.js programs in another folder
           - link to another folder
           - link to the log folder
+          - mount helper that runs as root
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -586,6 +593,7 @@ jobs:
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               sed -i "s|^set -euo pipefail|&\nRUNNER_TEMP='${program%/bin/*}/_work/_temp'|" actions/lockdown-runner/lockdown.sh
+          # A copy in the work folder, where the job's user can write.
           - case: Node.js programs in another folder
             expected: "the runner's Node.js programs are in an unexpected folder: /home/runner/work/_temp/externals"
             sabotage: |
@@ -605,6 +613,9 @@ jobs:
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               ln -s "${program%/bin/*}/_diag" "${program%/bin/*}/externals/logs"
+          - case: mount helper that runs as root
+            expected: fusermount3 still runs as root
+            sabotage: sed -i 's|chmod u-s|chmod u+s|' actions/lockdown-runner/lockdown.sh
           # This mount command reports success but skips the folder named in the case.
           - case: writable /usr
             expected: /usr is still writable

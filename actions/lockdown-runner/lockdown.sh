@@ -160,6 +160,15 @@ outside="$(find "$runner" "$externals" "${skip_logs[@]}" -type l -exec readlink 
 ')" || fail "could not check the links in the runner's folder"
 [[ -z "$outside" ]] || fail "the runner's folder has links to other places: ${outside%%$'\n'*}"
 
+# These run as root for every user, who can then mount something over any folder they can
+# write to, such as the home folder above the runner. ubuntu-24.04 has no such ntfs-3g.
+for name in fusermount3 ntfs-3g; do
+  helper="/usr/bin/$name"
+  [[ -e "$helper" ]] || continue
+  as_root /usr/bin/chmod u-s "$helper" || fail "could not turn off mounts through $name"
+  [[ ! -u "$helper" ]] || fail "$name still runs as root"
+done
+
 # The images let everyone write to hundreds of thousands of files in /usr and /opt,
 # and to a few in /var/lib/gems.
 # Changing all their permissions takes minutes; a read-only mount takes no time.
@@ -178,4 +187,4 @@ done
 rules="$(as_root /usr/bin/bash -c '/usr/bin/truncate -s 0 /etc/sudoers.d/runner; /usr/bin/sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
 [[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's files and system folders, and sudo are closed."
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's files and system folders, FUSE mounts and sudo are closed."

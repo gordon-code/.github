@@ -32,7 +32,7 @@ steps:
 
 Pin it to a full commit SHA. It has no inputs.
 
-It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners. When no containers are running, it takes up to 2 seconds on 26.04, and usually 3 to 10 seconds on 24.04, sometimes longer. It only works on GitHub-hosted Linux runners, and not on `ubuntu-slim`, which runs in a container. On a self-hosted runner it stops the job, because the runner's files are in other places, and the changes it made before that stay on the machine.
+It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners. When no containers are running, it takes up to 2 seconds on 26.04, and usually 3 to 10 seconds on 24.04, sometimes longer. It only works on GitHub-hosted Linux runners, and not on `ubuntu-slim`, which runs in a container. On a self-hosted runner it stops the job, because the runner is set up differently there, and the changes it made before that stay on the machine.
 
 ### What it does
 
@@ -43,6 +43,7 @@ It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` r
 | Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
 | Stops Docker, containerd and Podman's root service | Docker no longer works, through any address or any connection already open. It would otherwise give root. |
 | Gives the runner's own files and the program that starts the runner to root, and locks their folders in place | The rest of the job can't change the programs that run it, or put others in their place. The images let the job's user write to them. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
+| Stops `fusermount3` and `ntfs-3g` from running as root | Later steps can't make FUSE mounts. The images let every user mount something over a folder they can write to, such as the home folder above the runner. |
 | Makes `/usr`, `/opt` and `/var/lib/gems` read-only | The rest of the job can't add or change anything there, except through files and folders that are already open. The images let every user write to hundreds of thousands of files and folders there, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
 | Empties `/etc/sudoers.d/runner` | `sudo` no longer works. |
 
@@ -69,7 +70,7 @@ So it blocks scripts that look for secrets by opening the runner's memory in `/p
 
 ### What stops working
 
-Steps after it can't use `sudo`, Docker, `gdb`, `strace` or core dumps. Do that work before it, or in another job.
+Steps after it can't use `sudo`, Docker, `gdb`, `strace` or core dumps. They can't make FUSE mounts either, for example with `sshfs` or `rclone mount`, and AppImages that need one don't start. Do that work before it, or in another job.
 
 The runner can't update its own programs during the job.
 
