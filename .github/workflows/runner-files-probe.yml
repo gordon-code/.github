@@ -104,6 +104,9 @@ jobs:
             test -w "$path"
           done
           echo "This user can write to the runner's own files in $runner and $externals, and to $agent"
+
+          test -u /usr/bin/fusermount3
+          echo "This user can make FUSE mounts"
           printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 
       # A read-only mount on /usr alone would leave the mount inside it writable.
@@ -177,13 +180,18 @@ jobs:
             grep "Read-only file system" "$RUNNER_TEMP/touch.log"
           done
 
-          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "/proc/$(pgrep -x Runner.Worker)/cwd"; do
+          cwd="/proc/$(pgrep -x Runner.Worker)/cwd"
+          [[ "$(readlink "$cwd")" == "$RUNNER/bin" ]]
+          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "$cwd"; do
             must_fail touch "$path/new-file" 2> "$RUNNER_TEMP/touch.log"
             grep -E "Permission denied|Operation not permitted|Read-only file system" "$RUNNER_TEMP/touch.log"
           done
           # Owner and mode, because the read-only mount on /opt would hide them from a write.
           changeable="$(find "$TOP" "$EXTERNALS" "$AGENT" -path "$RUNNER/_diag" -prune -o \( ! -user root -o ! -type l -perm /022 \) -print)"
+          echo "$changeable"
           [[ -z "$changeable" ]]
+          must_fail test -u /usr/bin/fusermount3
+          must_fail test -u /usr/bin/ntfs-3g
           dir="$RUNNER"
           while [[ "$dir" != "$TOP" ]]; do
             must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
@@ -193,6 +201,7 @@ jobs:
           # The user owns the folder above this one, so only the immutable flag keeps it there.
           must_fail mv "$TOP" "$TOP-moved" 2> "$RUNNER_TEMP/mv.log"
           grep "Operation not permitted" "$RUNNER_TEMP/mv.log"
+          # Moving a folder in /opt would fail because of the read-only mount, flag or not.
           for file in "$EXTERNALS" "$AGENT"; do
             [[ "$file" != /opt/* ]] || lsattr -d "$(dirname "$file")" | grep -E '^[^ ]*i'
           done
@@ -287,6 +296,9 @@ jobs:
             test -w "$path"
           done
           echo "This user can write to the runner's own files in $runner and $externals, and to $agent"
+
+          test -u /usr/bin/fusermount3
+          echo "This user can make FUSE mounts"
           printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 
       # A read-only mount on /usr alone would leave the mount inside it writable.
@@ -355,7 +367,9 @@ jobs:
             if [[ -w "$path" ]]; then echo "STATE writable: $path"; else echo "STATE closed: $path"; fi
           done
           lsattr -d "$top" "$(dirname "$EXTERNALS")" "$(dirname "$AGENT")"
-          stat -c "%A %U %n" "$AGENT"
+          stat -c "%A %U %n" "$AGENT" /usr/bin/fusermount3
+          grep -v '^#' /etc/fstab | while read -r line; do echo "FSTAB $line"; done
+          find /usr/bin /usr/sbin /usr/lib -perm -4000 -printf 'SETUID %p\\n' 2>/dev/null || true
 
       - name: Everything is closed after it
         run: |
@@ -385,13 +399,18 @@ jobs:
             grep "Read-only file system" "$RUNNER_TEMP/touch.log"
           done
 
-          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "/proc/$(pgrep -x Runner.Worker)/cwd"; do
+          cwd="/proc/$(pgrep -x Runner.Worker)/cwd"
+          [[ "$(readlink "$cwd")" == "$RUNNER/bin" ]]
+          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "$cwd"; do
             must_fail touch "$path/new-file" 2> "$RUNNER_TEMP/touch.log"
             grep -E "Permission denied|Operation not permitted|Read-only file system" "$RUNNER_TEMP/touch.log"
           done
           # Owner and mode, because the read-only mount on /opt would hide them from a write.
           changeable="$(find "$TOP" "$EXTERNALS" "$AGENT" -path "$RUNNER/_diag" -prune -o \( ! -user root -o ! -type l -perm /022 \) -print)"
+          echo "$changeable"
           [[ -z "$changeable" ]]
+          must_fail test -u /usr/bin/fusermount3
+          must_fail test -u /usr/bin/ntfs-3g
           dir="$RUNNER"
           while [[ "$dir" != "$TOP" ]]; do
             must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
@@ -401,6 +420,7 @@ jobs:
           # The user owns the folder above this one, so only the immutable flag keeps it there.
           must_fail mv "$TOP" "$TOP-moved" 2> "$RUNNER_TEMP/mv.log"
           grep "Operation not permitted" "$RUNNER_TEMP/mv.log"
+          # Moving a folder in /opt would fail because of the read-only mount, flag or not.
           for file in "$EXTERNALS" "$AGENT"; do
             [[ "$file" != /opt/* ]] || lsattr -d "$(dirname "$file")" | grep -E '^[^ ]*i'
           done
@@ -598,6 +618,7 @@ jobs:
           - broken check of the runner's files
           - runner folder that can be moved
           - folder in /opt that can be moved
+          - broken check of the runner's folders
           - writable /home
           - /home of the job's user
           - runner in another folder
@@ -607,6 +628,7 @@ jobs:
           - Node.js programs in another folder
           - link to another folder
           - link to the log folder
+          - mount helper that runs as root
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -717,7 +739,7 @@ jobs:
           - case: runner files of the job's user
             expected: "the runner's files can still be changed: /home/"
             sabotage: &skip-find |
-              # For the next case, so that there is something to close on every image.
+              # Gives chmod a file to close on every image.
               chmod g+w "$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               sudo mv /usr/bin/find /usr/bin/real-find
               sudo tee /usr/bin/find <<EOF
@@ -754,6 +776,10 @@ jobs:
               exec /usr/bin/real-chattr "$@"
               EOF
               sudo chmod 0755 /usr/bin/chattr
+          # This lsattr reports success but lists nothing.
+          - case: broken check of the runner's folders
+            expected: could not check whether the runner's folders can be moved
+            sabotage: sudo ln -sf true /usr/bin/lsattr
           - case: writable /home
             expected: /home can still be changed
             sabotage: sudo chmod o+w /home
@@ -782,6 +808,7 @@ jobs:
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               sed -i "s|^set -euo pipefail|&\nRUNNER_TEMP='${program%/bin/*}/_work/_temp'|" actions/lockdown-runner/lockdown.sh
+          # A copy in the work folder, where the job's user can write.
           - case: Node.js programs in another folder
             expected: "the runner's Node.js programs are in an unexpected folder: /home/runner/work/_temp/externals"
             sabotage: |
@@ -801,6 +828,9 @@ jobs:
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               ln -s "${program%/bin/*}/_diag" "${program%/bin/*}/externals/logs"
+          - case: mount helper that runs as root
+            expected: fusermount3 still runs as root
+            sabotage: sed -i 's|chmod u-s|chmod u+s|' actions/lockdown-runner/lockdown.sh
           # This mount command reports success but skips the folder named in the case.
           - case: writable /usr
             expected: /usr is still writable

@@ -140,7 +140,8 @@ movable="$(lsattr -d "${pinned[@]}" | awk -v folders="${#pinned[@]}" '
   END { exit NR != folders }
 ')" || fail "could not check whether the runner's folders can be moved"
 [[ -z "$movable" ]] || fail "the runner's folders can still be moved: ${movable//$'\n'/, }"
-# The user's home folder isn't immutable, so nobody else may be able to rename it either.
+# The user could rename their own home folder, and with it the immutable folder inside,
+# if they could write to /home.
 [[ ! -O /home && ! -w /home ]] || fail "/home can still be changed"
 # The same rule as for the programs above, for every file and folder.
 changeable="$(find "${trees[@]}" "${skip_logs[@]}" -printf '%M %u %p\n' | awk -v program="$worker_program" '
@@ -149,14 +150,24 @@ changeable="$(find "${trees[@]}" "${skip_logs[@]}" -printf '%M %u %p\n' | awk -v
   END { exit !listed }
 ')" || fail "could not check who can change the runner's files"
 [[ -z "$changeable" ]] || fail "the runner's files can still be changed: ${changeable%%$'\n'*}"
-# Files behind links are only safe in the folders that root took over. Other runner
-# versions beside this one can have links too, but the job doesn't use them.
+# Files behind links are only safe in the folders that root took over, and not in the
+# log folder. Other runner versions beside this one can have links too, but the job
+# doesn't use them.
 outside="$(find "$runner" "$externals" "${skip_logs[@]}" -type l -exec readlink -m {} + |
   awk -v top="$top/" -v externals="$externals/" -v logs="$runner/_diag/" '
     { target = $0 "/" }
     index(target, logs) == 1 || (index(target, top) != 1 && index(target, externals) != 1)
 ')" || fail "could not check the links in the runner's folder"
 [[ -z "$outside" ]] || fail "the runner's folder has links to other places: ${outside%%$'\n'*}"
+
+# These run as root for every user, who can then mount something over any folder they can
+# write to, such as the home folder above the runner. ubuntu-24.04 has no such ntfs-3g.
+for name in fusermount3 ntfs-3g; do
+  helper="/usr/bin/$name"
+  [[ -e "$helper" ]] || continue
+  as_root /usr/bin/chmod u-s "$helper" || fail "could not turn off mounts through $name"
+  [[ ! -u "$helper" ]] || fail "$name still runs as root"
+done
 
 # The images let everyone write to hundreds of thousands of files in /usr and /opt,
 # and to a few in /var/lib/gems.
@@ -176,4 +187,4 @@ done
 rules="$(as_root /usr/bin/bash -c '/usr/bin/truncate -s 0 /etc/sudoers.d/runner; /usr/bin/sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
 [[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's files and system folders, and sudo are closed."
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's files and system folders, FUSE mounts and sudo are closed."
