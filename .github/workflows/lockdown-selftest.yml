@@ -116,6 +116,7 @@ jobs:
           if [[ "$(lsb_release -rs)" == 26.04 ]]; then test -u /usr/bin/ntfs-3g; fi
           echo "FUSE mount programs run as root for every user"
           # mount, umount and mount.cifs keep root rights, because fstab lets users mount nothing.
+          test -r /etc/fstab
           if grep -v '^#' /etc/fstab | grep -w -e user -e users -e owner -e group; then exit 1; fi
           printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 

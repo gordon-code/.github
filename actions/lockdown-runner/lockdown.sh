@@ -161,9 +161,10 @@ outside="$(find "$runner" "$externals" "${skip_logs[@]}" -type l -exec readlink 
 [[ -z "$outside" ]] || fail "the runner's folder has links to other places: ${outside%%$'\n'*}"
 
 # These can run as root for every user, to mount something on a folder that the user can
-# write to. The home folder above the runner is such a folder. fusermount is a link to
-# fusermount3, unless the older fuse package is installed. mount, umount and mount.cifs
-# run as root too, but let users mount only what /etc/fstab allows.
+# write to. The home folder above the runner is such a folder, and a mount on it would
+# cover the runner's folder. fusermount is a link to fusermount3, unless the older fuse
+# package is installed. mount, umount and mount.cifs can run as root too, but let users
+# mount only what /etc/fstab allows.
 for name in fusermount3 fusermount ntfs-3g; do
   helper="/usr/bin/$name"
   [[ -e "$helper" ]] || continue
@@ -189,4 +190,4 @@ done
 rules="$(as_root /usr/bin/bash -c '/usr/bin/truncate -s 0 /etc/sudoers.d/runner; /usr/bin/sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
 [[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's files and system folders, root rights of the FUSE mount programs, and sudo are closed."
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's program files and to system folders, root rights of the FUSE mount programs, and sudo are closed."

@@ -12,6 +12,8 @@ Put it after trusted tool setup. Use long-lived keys right after it, before any 
 
 Use the key in a `run:` step, as below. An action with a post step, such as `actions/create-github-app-token`, gets the key again at the end of the job, after third-party code has run.
 
+An action from another repository can also have a pre step. GitHub runs it at the start of the job, before the lockdown, even if the action is listed after it. Use such an action only if you trust it, or put it in another job.
+
 ```yaml
 steps:
   - uses: actions/checkout@<commit SHA> # version
@@ -30,7 +32,7 @@ steps:
   - run: npm test
 ```
 
-Pin it to a full commit SHA. It has no inputs.
+Pin it to a full commit SHA. It has no inputs. Use it once per job: a second use fails, because `sudo` is gone. Don't run it with `background: true` or inside `parallel`, because other steps could then run before it has finished.
 
 It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners. When no containers are running, it takes up to 2 seconds on 26.04, and usually 3 to 10 seconds on 24.04, sometimes longer. It only works on GitHub-hosted Linux runners, and not on `ubuntu-slim`, which runs in a container. On a self-hosted runner it normally stops the job, because the runner is set up differently there, and the changes it made before that stay on the machine.
 
@@ -43,7 +45,7 @@ It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` r
 | Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
 | Stops Docker, containerd and Podman's root service | Docker no longer works, through any address or any connection already open. It would otherwise give root. |
 | Gives the runner's own files and the program that starts the runner to root, and locks their folders in place | The rest of the job can't change the programs that run it, or put others in their place, except through files that are already open. The images let the job's user write to them. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
-| Stops `fusermount3`, `fusermount` and `ntfs-3g` from running as root | They no longer have the root rights that a mount visible to the whole job needs. On the images, `fusermount3` runs as root for every user, and on Ubuntu 26.04 `ntfs-3g` does too. `mount`, `umount` and `mount.cifs` still do, but let users mount only what `/etc/fstab` allows. |
+| Stops `fusermount3`, `fusermount` and `ntfs-3g` from running as root | They no longer have the root rights that a mount visible to the whole job needs. On the images, `fusermount3` runs as root for every user, and on Ubuntu 26.04 `ntfs-3g` does too. `mount`, `umount` and, on some machines, `mount.cifs` still do, but let users mount only what `/etc/fstab` allows. |
 | Makes `/usr`, `/opt` and `/var/lib/gems` read-only | The rest of the job can't add or change anything there, except through files and folders that are already open. The images let every user write to hundreds of thousands of files and folders there, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
 | Empties `/etc/sudoers.d/runner` | `sudo` no longer works. |
 
@@ -51,12 +53,12 @@ For the runner's own files, the program that starts it, `/usr` and `/opt`, the s
 
 Programs that the action runs as root are called by their full path. `sudo` otherwise looks in `/usr/local/bin`, where the images let every user write, before `/usr/bin`, so an earlier step's program with the same name would run instead. The job fails if one of these programs is missing, or if it or a folder on the way to it isn't owned by root or is writable by a group or everyone.
 
-It checks each change and fails the job unless it can tell that the change worked. A change to the runner image can therefore stop a job until the action is fixed or removed. If it fails, steps with `if: always()` and post steps still run, without the full protection, so don't use keys there, and don't set `continue-on-error` on it.
+It checks each change and fails the job unless it can tell that the change worked. A change to the runner image can therefore stop a job until the action is fixed or removed. If it fails, is cancelled, or is skipped because an earlier step failed, post steps and steps with a condition such as `if: always()` still run, without the full protection, so don't use keys there. Don't set `continue-on-error` on it.
 
 ### What it does not protect
 
 - **Secrets that third-party code can reach directly.** That means secrets you pass to it, and secrets used in any step after it has run. It shares a user with every other step, so it can tamper with the commands and actions they use.
-- **Anything that ran before it.** Earlier code may already have read memory or changed the machine. Files and folders it already has open stay open, including the runner's debugger pipes and program files, and anything in the read-only folders. Files there also stay writable through links or mounts it made somewhere else. Root processes it started keep running.
+- **Anything that ran before it,** including background steps that are still running, and pre steps and Docker image builds of actions listed later. Earlier code may already have read memory or changed the machine. Files and folders it already has open stay open, including the runner's debugger pipes and program files, and anything in the read-only folders. Files there also stay writable through links or mounts it made somewhere else. Root processes it started keep running.
 - **The lockdown itself, from code that ran before it.** Full paths only stop programs with the same name in another folder. Earlier code could use `sudo`, so it may have replaced the real programs, the libraries they load or the settings of `sudo`. It could also change the action's own files, or set variables such as `LD_PRELOAD` that affect the action's script itself, which doesn't run as root. System services have `/usr/local/bin` in their search list too, and can start programs from there as root, also during and after the lockdown. Docker and containerd can do so until they have stopped.
 - **Tokens on disk**, such as `docker login` or the credentials `actions/checkout` keeps by default.
 - **Environment variables of running steps.** Processes of the same user can still read them in `/proc`.
