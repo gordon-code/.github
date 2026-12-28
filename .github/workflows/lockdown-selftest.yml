@@ -98,13 +98,19 @@ jobs:
           done
           echo "This user can write to the system folders"
 
-          # The runner's current folder is bin. This link leads there past any later mount.
           program="$(readlink "/proc/$worker/exe")"
           runner="${program%/bin/*}"
-          for path in "$(dirname "$runner")" "$runner" "$runner"/{bin,bin/Runner.Worker.dll,externals/} "$runner"/externals/node*/bin/node "/proc/$worker/cwd/"; do
+          agent="$(readlink "/proc/$(ps -o ppid= -p "$(pgrep -x Runner.Listener)" | xargs)/exe")"
+          externals="$(readlink -f "$runner/externals")"
+          # /home/<user>/<folder>, like in the script.
+          top="$(cut -d / -f 1-4 <<<"$runner")"
+          # The runner's current folder is bin. This link leads there past any later mount.
+          for path in "$top" "$runner" "$runner"/{bin,bin/Runner.Worker.dll} "/proc/$worker/cwd/" \
+            "$(dirname "$externals")" "$externals" "$externals"/node*/bin/node "$(dirname "$agent")" "$agent"; do
             test -w "$path"
           done
-          echo "This user can write to the runner's own files in $runner"
+          echo "This user can write to the runner's own files in $runner and $externals, and to $agent"
+          printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 
       # A read-only mount on /usr alone would leave the mount inside it writable.
       - name: Add more writable system folders
@@ -177,30 +183,27 @@ jobs:
             grep "Read-only file system" "$RUNNER_TEMP/touch.log"
           done
 
-          worker="$(pgrep -x Runner.Worker)"
-          program="$(readlink "/proc/$worker/exe")"
-          runner="${program%/bin/*}"
-          top="$(cut -d / -f 1-4 <<<"$runner")"
-          # An immutable folder gives "Operation not permitted". On ubuntu-24.04, externals is
-          # in /opt, which is read-only too.
-          for path in "$top/new-file" "$runner"/{new-file,bin/new-file,bin/Runner.Worker.dll,externals/new-file} \
-            "$runner"/externals/node*/bin/node "/proc/$worker/cwd/"{new-file,Runner.Worker.dll}; do
-            must_fail touch "$path" 2> "$RUNNER_TEMP/touch.log"
+          for path in "$TOP" "$RUNNER" "$RUNNER"/bin "$EXTERNALS" "/proc/$(pgrep -x Runner.Worker)/cwd"; do
+            must_fail touch "$path/new-file" 2> "$RUNNER_TEMP/touch.log"
             grep -E "Permission denied|Operation not permitted|Read-only file system" "$RUNNER_TEMP/touch.log"
           done
-          changeable="$(find "$top" "$(readlink -f "$runner/externals")" -path "$runner/_diag" -prune -o \( ! -user root -o ! -type l -perm /022 \) -print)"
+          # Owner and mode, because the read-only mount on /opt would hide them from a write.
+          changeable="$(find "$TOP" "$EXTERNALS" "$AGENT" -path "$RUNNER/_diag" -prune -o \( ! -user root -o ! -type l -perm /022 \) -print)"
           [[ -z "$changeable" ]]
-          dir="$runner"
-          while [[ "$dir" != "$top" ]]; do
+          dir="$RUNNER"
+          while [[ "$dir" != "$TOP" ]]; do
             must_fail mv "$dir" "$dir-moved" 2> "$RUNNER_TEMP/mv.log"
             grep -E "Permission denied|Operation not permitted" "$RUNNER_TEMP/mv.log"
             dir="$(dirname "$dir")"
           done
           # The user owns the folder above this one, so only the immutable flag keeps it there.
-          must_fail mv "$top" "$top-moved" 2> "$RUNNER_TEMP/mv.log"
+          must_fail mv "$TOP" "$TOP-moved" 2> "$RUNNER_TEMP/mv.log"
           grep "Operation not permitted" "$RUNNER_TEMP/mv.log"
-          touch "$runner"/_diag/{,pages/,blocks/}new-file
-          rm "$runner"/_diag/{,pages/,blocks/}new-file
+          for file in "$EXTERNALS" "$AGENT"; do
+            [[ "$file" != /opt/* ]] || lsattr -d "$(dirname "$file")" | grep -E '^[^ ]*i'
+          done
+          touch "$RUNNER"/_diag/{,pages/,blocks/}new-file
+          rm "$RUNNER"/_diag/{,pages/,blocks/}new-file
 
           cp /usr/bin/python3 "$RUNNER_TEMP/crash-after"
           "$RUNNER_TEMP/crash-after" -c 'import os; os.abort()' || true
@@ -392,13 +395,16 @@ jobs:
           - runner files writable by a group
           - broken check of the runner's files
           - runner folder that can be moved
+          - folder in /opt that can be moved
           - writable /home
           - /home of the job's user
           - runner in another folder
           - listener in another folder
+          - runner started by another program
           - work folder in the runner's folder
           - Node.js programs in another folder
           - link to another folder
+          - link to the log folder
           - writable /usr
           - writable /opt
           - writable /var/lib/gems
@@ -507,6 +513,7 @@ jobs:
           - case: runner files of the job's user
             expected: "the runner's files can still be changed: /home/"
             sabotage: &skip-find |
+              # For the next case, so that there is something to close on every image.
               chmod g+w "$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               sudo mv /usr/bin/find /usr/bin/real-find
               sudo tee /usr/bin/find <<EOF
@@ -527,14 +534,28 @@ jobs:
             sabotage: sudo ln -sf true /usr/bin/find
           # This chattr reports success but does nothing.
           - case: runner folder that can be moved
-            expected: "the runner's folder can still be moved"
+            expected: "the runner's folders can still be moved: /home/runner/"
             sabotage: sudo ln -sf true /usr/bin/chattr
+          # This chattr leaves out the folders in /opt.
+          - case: folder in /opt that can be moved
+            expected: "the runner's folders can still be moved: /opt/"
+            sabotage: |
+              sudo mv /usr/bin/chattr /usr/bin/real-chattr
+              sudo tee /usr/bin/chattr <<'EOF'
+              #!/usr/bin/bash
+              for argument; do
+                shift
+                [[ "$argument" == /opt/* ]] || set -- "$@" "$argument"
+              done
+              exec /usr/bin/real-chattr "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/chattr
           - case: writable /home
             expected: /home can still be changed
             sabotage: sudo chmod o+w /home
           - case: /home of the job's user
             expected: /home can still be changed
-            sabotage: sudo chown runner /home
+            sabotage: sudo chown runner /home && sudo chmod 0555 /home
           # This readlink gives a folder that the script doesn't know how to protect.
           - case: runner in another folder
             expected: "the runner is in an unexpected folder: /srv/runner/bin/Runner.Worker"
@@ -549,6 +570,9 @@ jobs:
           - case: listener in another folder
             expected: Runner.Listener is not in the same folder as Runner.Worker
             sabotage: sed -i 's|/proc/$listener/exe|/proc/self/exe|' actions/lockdown-runner/lockdown.sh
+          - case: runner started by another program
+            expected: "the runner was started by an unexpected program: /usr/"
+            sabotage: sed -i 's|^agent=.*PPid.*/exe")"|agent="$(readlink /proc/self/exe)"|' actions/lockdown-runner/lockdown.sh
           - case: work folder in the runner's folder
             expected: "the job's work folder is inside the runner's folder"
             sabotage: |
@@ -568,6 +592,11 @@ jobs:
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
               ln -s /srv "${program%/bin/*}/externals/outside"
+          - case: link to the log folder
+            expected: "the runner's folder has links to other places: /home/runner/"
+            sabotage: |
+              program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
+              ln -s "${program%/bin/*}/_diag" "${program%/bin/*}/externals/logs"
           # This mount command reports success but skips the folder named in the case.
           - case: writable /usr
             expected: /usr is still writable
