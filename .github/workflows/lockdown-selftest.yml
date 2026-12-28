@@ -115,6 +115,8 @@ jobs:
           # On ubuntu-24.04, ntfs-3g doesn't have this bit.
           if [[ "$(lsb_release -rs)" == 26.04 ]]; then test -u /usr/bin/ntfs-3g; fi
           echo "FUSE mount programs run as root for every user"
+          # mount, umount and mount.cifs keep root rights, because fstab lets users mount nothing.
+          if grep -v '^#' /etc/fstab | grep -w -e user -e users -e owner -e group; then exit 1; fi
           printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 
       # A read-only mount on /usr alone would leave the mount inside it writable.
@@ -126,12 +128,12 @@ jobs:
           sudo mount -t tmpfs -o mode=0777 tmpfs /usr/share/writable-mount
           touch /usr/share/writable-mount/file
 
-      - name: Add the mount program of the older fuse package
+      # On the images, fusermount is a link to fusermount3. The older package has its own program.
+      - name: Put a separate fusermount in place
         run: |
           sudo rm -f /usr/bin/fusermount
           sudo cp /usr/bin/fusermount3 /usr/bin/fusermount
           sudo chmod 4755 /usr/bin/fusermount
-          test -u /usr/bin/fusermount
 
       - name: Open other ways into Docker
         run: |
@@ -622,7 +624,7 @@ jobs:
             expected: "the runner's folder has links to other places: /home/runner/"
             sabotage: |
               program="$(readlink "/proc/$(pgrep -x Runner.Worker)/exe")"
-              ln -s "${program%/bin/*}/_diag" "${program%/bin/*}/externals/logs"
+              ln -s "${program%/bin/*}/_diag" "${program%/bin/*}/bin/logs"
           - case: FUSE mount program that runs as root
             expected: fusermount3 still runs as root
             sabotage: sed -i 's|chmod u-s|chmod u+s|' actions/lockdown-runner/lockdown.sh

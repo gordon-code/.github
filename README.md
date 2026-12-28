@@ -32,7 +32,7 @@ steps:
 
 Pin it to a full commit SHA. It has no inputs.
 
-It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners. When no containers are running, it takes up to 2 seconds on 26.04, and usually 3 to 10 seconds on 24.04, sometimes longer. It only works on GitHub-hosted Linux runners, and not on `ubuntu-slim`, which runs in a container. On a self-hosted runner it stops the job, because the runner is set up differently there, and the changes it made before that stay on the machine.
+It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners. When no containers are running, it takes up to 2 seconds on 26.04, and usually 3 to 10 seconds on 24.04, sometimes longer. It only works on GitHub-hosted Linux runners, and not on `ubuntu-slim`, which runs in a container. On a self-hosted runner it normally stops the job, because the runner is set up differently there, and the changes it made before that stay on the machine.
 
 ### What it does
 
@@ -42,16 +42,16 @@ It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` r
 | Turns off core dumps | Crashing a process no longer leaves a readable copy of its memory. |
 | Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
 | Stops Docker, containerd and Podman's root service | Docker no longer works, through any address or any connection already open. It would otherwise give root. |
-| Gives the runner's own files and the program that starts the runner to root, and locks their folders in place | The rest of the job can't change the programs that run it, or put others in their place. The images let the job's user write to them. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
+| Gives the runner's own files and the program that starts the runner to root, and locks their folders in place | The rest of the job can't change the programs that run it, or put others in their place, except through files that are already open. The images let the job's user write to them. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
 | Stops `fusermount3`, `fusermount` and `ntfs-3g` from running as root | They no longer have the root rights that a mount visible to the whole job needs. On the images, `fusermount3` runs as root for every user, and on Ubuntu 26.04 `ntfs-3g` does too. `mount`, `umount` and `mount.cifs` still do, but let users mount only what `/etc/fstab` allows. |
 | Makes `/usr`, `/opt` and `/var/lib/gems` read-only | The rest of the job can't add or change anything there, except through files and folders that are already open. The images let every user write to hundreds of thousands of files and folders there, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
 | Empties `/etc/sudoers.d/runner` | `sudo` no longer works. |
 
-For the runner's own files, the program that starts it, `/usr` and `/opt`, the self-test shows that the write access existed and is gone. For `/var/lib/gems`, where Ubuntu 24.04 leaves a few files writable, it shows that a writable folder added by the test is closed. For the FUSE mount programs, it shows only that they ran as root for every user and no longer do. It doesn't show whether any of that access could have been used, for example to get root.
+For the runner's own files, the program that starts it, `/usr` and `/opt`, the self-test shows that the write access existed and is gone. For `/var/lib/gems`, where Ubuntu 24.04 leaves a few files writable, it shows that a writable folder added by the test is closed. For `fusermount3`, and for `ntfs-3g` on Ubuntu 26.04, it shows only that they ran as root for every user and no longer do. For a separate `fusermount`, it shows that a copy added by the test no longer does. It doesn't show whether any of that access could have been used, for example to get root.
 
 Programs that the action runs as root are called by their full path. `sudo` otherwise looks in `/usr/local/bin`, where the images let every user write, before `/usr/bin`, so an earlier step's program with the same name would run instead. The job fails if one of these programs is missing, or if it or a folder on the way to it isn't owned by root or is writable by a group or everyone.
 
-It checks each change and fails the job unless it can tell that the change worked. A change to the runner image can therefore stop a job until the action is fixed or removed.
+It checks each change and fails the job unless it can tell that the change worked. A change to the runner image can therefore stop a job until the action is fixed or removed. If it fails, steps with `if: always()` and post steps still run, without the full protection, so don't use keys there, and don't set `continue-on-error` on it.
 
 ### What it does not protect
 
@@ -70,7 +70,7 @@ So it blocks scripts that look for secrets by opening the runner's memory in `/p
 
 ### What stops working
 
-Steps after it can't use `sudo`, Docker, `gdb`, `strace` or core dumps. FUSE mounts that go through `fusermount3` don't work either, for example with `sshfs` or `rclone mount`, and some AppImages may not start. Do that work before it, or in another job.
+Steps after it, and the post steps of actions used before it, can't use `sudo`, Docker, `gdb`, `strace` or core dumps. New FUSE mounts that go through `fusermount3` don't work either, for example with `sshfs` or `rclone mount`, some AppImages may not start, and `fusermount3 -u` can't unmount an earlier mount. Do that work before it, or in another job.
 
 The runner can't update its own programs during the job.
 
