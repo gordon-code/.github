@@ -327,7 +327,7 @@ jobs:
           # mount-only checks nothing itself, so that only the steps after it can fail
           case "$VARIANT" in
             no-protection)
-              sed -i "/^# The job's user owns/,/^\[\[ ! -O \/home/d; /^# Follows links/,/^\[\[ -z .*programs that/d" "$script" ;;
+              sed -i "/^# The job's user owns/,/^\[\[ ! -O \/home/d; /^# The checks above don't follow/,/^\[\[ -z .*programs that/d" "$script" ;;
             mount-only)
               sed -i "/^as_root \/usr\/bin\/find/d; /^# The same rule/,/^\[\[ -z .*runner's files can/d; s/mount --bind \"\$top\"/mount --bind -o ro \"\$top\"/" "$script"
               sed -i '/^mountpoint/a as_root /usr/bin/mount --bind "$runner/_diag" "$runner/_diag"\nas_root /usr/bin/mount -o remount,bind,rw "$runner/_diag"' "$script" ;;
@@ -416,7 +416,7 @@ jobs:
       - uses: actions/cache/save@v6.1.0
         with:
           path: cached
-          key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: weakened-${{ matrix.variant }}-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Delete it
         run: rm -r cached
@@ -424,7 +424,7 @@ jobs:
       - uses: actions/cache/restore@v6.1.0
         with:
           path: cached
-          key: lockdown-selftest-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: weakened-${{ matrix.variant }}-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           fail-on-cache-miss: true
 
   stand-ins:

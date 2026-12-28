@@ -142,7 +142,7 @@ for dir in "${folders[@]}"; do
 done
 
 # The checks above don't follow links, and on some images externals is a link to /opt.
-# The runner starts externals/node*/bin/node, so three levels are enough.
+# The Node.js program that the runner starts is three levels down.
 changeable="$(find -L "$runner/bin" "$runner/externals" -maxdepth 3 -writable)" || fail "could not check the programs that the runner starts"
 [[ -z "$changeable" ]] || fail "programs that the runner starts can still be changed: ${changeable%%$'\n'*}"
 

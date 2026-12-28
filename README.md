@@ -32,7 +32,7 @@ steps:
 
 Pin it to a full commit SHA. It has no inputs.
 
-It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners and takes under a second when no containers are running. It does not support `ubuntu-slim`, which runs in a container. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
+It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` runners and takes about a second when no containers are running. It does not support `ubuntu-slim`, which runs in a container. Don't use it on a self-hosted runner that is reused between jobs, because its changes stay on the machine.
 
 ### What it does
 
