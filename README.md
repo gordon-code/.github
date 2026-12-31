@@ -44,6 +44,7 @@ It is tested every week on the GitHub-hosted `ubuntu-24.04` and `ubuntu-26.04` r
 | Turns off core dumps | Crashing a process no longer leaves a readable copy of its memory. |
 | Closes the .NET diagnostics files in `/tmp` | The runner is a .NET program, and these files let any process of the same user control it. |
 | Stops Docker, containerd and Podman's root service | Docker no longer works, through any address or any connection already open. It would otherwise give root. |
+| Stops root services that a job doesn't need, and all system timers | Services such as `cron`, `ssh`, `snapd` and `polkit` no longer run and can't be started again. The job fails if it finds a root service or an open socket in `/run` that it doesn't know. [The full lists](actions/lockdown-runner/README.md) are in the action's folder. |
 | Gives the runner's own files and the program that starts the runner to root, and locks their folders in place | The rest of the job can't change the programs that run it, or put others in their place, except through files that are already open. The images let the job's user write to them. The runner's log folder, `_diag`, stays writable, because the runner writes there during the job. |
 | Stops `fusermount3`, `fusermount` and `ntfs-3g` from running as root | They no longer have the root rights that a mount visible to the whole job needs. On the images, `fusermount3` runs as root for every user, and on Ubuntu 26.04 `ntfs-3g` does too. `mount`, `umount` and, on some machines, `mount.cifs` still do, but let users mount only what `/etc/fstab` allows. |
 | Makes `/usr`, `/opt` and `/var/lib/gems` read-only | The rest of the job can't add or change anything there, except through files and folders that are already open. The images let every user write to hundreds of thousands of files and folders there, including `/usr/share`, `/usr/local/bin` and the folder that lists D-Bus system services. |
@@ -58,13 +59,13 @@ It checks each change and fails the job unless it can tell that the change worke
 ### What it does not protect
 
 - **Secrets that third-party code can reach directly.** That means secrets you pass to it, and secrets used in any step after it has run. It shares a user with every other step, so it can tamper with the commands and actions they use.
-- **Anything that ran before it,** including background steps that are still running, and pre steps and Docker image builds of actions listed later. Earlier code may already have read memory or changed the machine. Files and folders it already has open stay open, including the runner's debugger pipes and program files, and anything in the read-only folders. Files there also stay writable through links or mounts it made somewhere else. Root processes it started keep running.
+- **Anything that ran before it,** including background steps that are still running, and pre steps and Docker image builds of actions listed later. Earlier code may already have read memory or changed the machine. Files and folders it already has open stay open, including the runner's debugger pipes and program files, and anything in the read-only folders. Files there also stay writable through links or mounts it made somewhere else. Root processes it started keep running, unless they are in a service that the action stops.
 - **The lockdown itself, from code that ran before it.** Full paths only stop programs with the same name in another folder. Earlier code could use `sudo`, so it may have replaced the real programs, the libraries they load or the settings of `sudo`. It could also change the action's own files, or set variables such as `LD_PRELOAD` that affect the action's script itself, which doesn't run as root. System services have `/usr/local/bin` in their search list too, and can start programs from there as root, also during and after the lockdown. Docker and containerd can do so until they have stopped.
 - **Tokens on disk**, such as `docker login` or the credentials `actions/checkout` keeps by default.
 - **Environment variables of running steps.** Processes of the same user can still read them in `/proc`.
 - **Publishing identity.** A job with `id-token: write` lets any of its steps get an identity token. Build and publish in separate jobs instead.
 - **Outgoing connections.** It doesn't limit them.
-- **Other root services.** The action stops only the container services above. It fails if a root process named `dockerd`, `containerd`, `podman`, `buildkitd` or `crio` is still running, but it can't recognize other programs that give root access. It doesn't change the user's groups either.
+- **Root programs that it keeps or can't see.** The [allowed services](actions/lockdown-runner/README.md#what-stays) still run as root. It doesn't look for root processes outside a system service, or for sockets outside `/run`, except those of .NET diagnostics and container daemons. It doesn't change the user's groups either.
 - **The runner's other files.** Its logs, including one in `/opt` that is open during the job, its work folder with the downloaded actions, and its temporary files still belong to the job's user, because the runner and the steps write there. The runner's processes run as that user too, so later steps can stop them.
 - **Code that gets root back.** Some tools give root back. The Nix installer does so unless `trust-runner-user` is `false`. Root can still reach memory, for example by turning core dumps on again, and can undo the protection of the runner's files and the read-only folders.
 
@@ -75,6 +76,8 @@ So it blocks scripts that look for secrets by opening the runner's memory in `/p
 Steps after it, and the post steps of actions used before it, can't use `sudo`, Docker, `gdb`, `strace` or core dumps. New FUSE mounts that go through `fusermount3` don't work either, for example with `sshfs` or `rclone mount`, some AppImages may not start, and `fusermount3 -u` can't unmount an earlier mount. Do that work before it, or in another job.
 
 The runner can't update its own programs during the job.
+
+Scheduled jobs, SSH logins to the runner, `snap`, and anything that asks `polkit` for permission stop working too. If an earlier step started a root service such as nginx, or a database with a socket in `/run` such as MySQL or PostgreSQL, the action fails and names it. Stop it first, or use another job.
 
 Nothing can add to or update the tools in `/usr`, `/opt` and `/var/lib/gems` after it. That includes:
 

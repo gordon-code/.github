@@ -1,5 +1,5 @@
 name: Lock down runner
-description: Blocks memory reads of other processes, protects the runner's own files, makes /usr, /opt and /var/lib/gems read-only, removes sudo and Docker, and stops FUSE mount programs from running as root, for the rest of the job
+description: Blocks memory reads of other processes, protects the runner's own files, makes /usr, /opt and /var/lib/gems read-only, removes sudo and Docker, stops root services that a job doesn't need, and stops FUSE mount programs from running as root, for the rest of the job
 runs:
   using: composite
   steps:

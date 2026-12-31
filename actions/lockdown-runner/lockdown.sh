@@ -16,8 +16,8 @@ fail() {
 # The kernel runs /bin/false, for each crash.
 root_programs=(
   /bin/false /usr/bin/bash /usr/bin/chattr /usr/bin/chmod /usr/bin/chown /usr/bin/env
-  /usr/bin/find /usr/bin/mount /usr/bin/sudo /usr/bin/systemctl /usr/bin/true
-  /usr/bin/truncate /usr/sbin/sysctl
+  /usr/bin/find /usr/bin/mount /usr/bin/rm /usr/bin/sudo /usr/bin/systemctl
+  /usr/bin/true /usr/bin/truncate /usr/sbin/sysctl
 )
 for program in "${root_programs[@]}"; do
   [[ -f "$program" && -x "$program" ]] || fail "$program is missing or not executable"
@@ -185,9 +185,141 @@ for dir in "${folders[@]}"; do
   [[ ",$options," == *,ro,* ]] || fail "$dir is still writable"
 done
 
+# Root services that a job doesn't need. The images have different ones, so a name that
+# isn't there is fine. Some of these start again on demand, through D-Bus or a socket.
+unneeded=(
+  ModemManager.service accounts-daemon.service acpid.service acpid.socket
+  apport-autoreport.path 'autovt@*.service' avahi-daemon.service avahi-daemon.socket
+  chrony.service cron.service fwupd.service 'getty@*.service' haveged.service 'hv-*-daemon.service'
+  irqbalance.service iscsid.service iscsid.socket lxd-installer.socket multipathd.service
+  multipathd.socket networkd-dispatcher.service open-vm-tools.service packagekit.service
+  'php*-fpm.service' polkit-agent-helper.socket polkit.service rpcbind.service rpcbind.socket
+  rsyslog.service 'serial-getty@*.service' snapd.service snapd.socket ssh.service ssh.socket
+  sshd-unix-local.socket sshd-vsock.socket syslog.socket udisks2.service
+  unattended-upgrades.service upower.service uuidd.service uuidd.socket vgauth.service
+  wpa_supplicant.service
+)
+# The system, its network, and the programs that connect the machine to GitHub and Azure.
+# systemd has other services that a job doesn't need, such as systemd-machined, so each
+# allowed one is named here.
+allowed_services=(
+  dbus-broker.service dbus.service egress-dns-resolver.service egress-outbound-proxy.service
+  hosted-compute-agent.service systemd-hostnamed.service systemd-journald.service
+  systemd-logind.service systemd-networkd.service systemd-resolved.service
+  systemd-timesyncd.service systemd-tmpfiles-clean.service systemd-udevd.service
+  systemd-userdbd.service walinuxagent.service
+)
+# The sockets of D-Bus and systemd. Matched strictly so wildcards cannot cross '/'.
+is_allowed_socket() {
+  local path="$1"
+  case "$path" in
+    /run/dbus/system_bus_socket | /run/systemd/notify | /run/systemd/journal/dev-log | /run/systemd/journal/socket | /run/systemd/journal/stdout)
+      return 0
+      ;;
+  esac
+  [[ "$path" =~ ^/run/(systemd(/[^/]+)?|udev)/io\.systemd\.[^/]+$ ]]
+}
+matches() {
+  local name="$1" pattern
+  shift
+  for pattern; do
+    # shellcheck disable=SC2053 # the lists have patterns
+    [[ "$name" != $pattern ]] || return 0
+  done
+  return 1
+}
+loaded="$(systemctl list-units --all --full --plain --no-legend --type=service,socket,path,timer)" || fail "could not list the system services"
+installed="$(systemctl list-unit-files --full --no-legend --type=service,socket,path)" || fail "could not list the installed services"
+# Timers start more root services later, so all of them stop.
+units=()
+while read -r unit _ state _; do
+  [[ "$state" != inactive && "$state" != failed ]] || continue
+  if [[ "$unit" == *.timer ]] || matches "$unit" "${unneeded[@]}"; then
+    units+=("$unit")
+  fi
+done <<<"$loaded"
+if ((${#units[@]})); then
+  as_root /usr/bin/systemctl stop "${units[@]}" || fail "could not stop the unneeded services"
+fi
+# A stopped socket unit leaves its file behind, which would look like an open socket.
+leftovers=()
+for unit in docker.socket podman.socket "${units[@]}"; do
+  [[ "$unit" == *.socket ]] || continue
+  paths="$(systemctl show -P Listen "$unit")" || fail "could not find the socket files of $unit"
+  while read -r path; do
+    case "$path" in
+      /run/*' (Stream)' | /run/*' (Datagram)' | /run/*' (SequentialPacket)')
+        leftovers+=("${path% (*)}")
+        ;;
+    esac
+  done <<<"$paths"
+done
+if ((${#leftovers[@]})); then
+  as_root /usr/bin/rm -f -- "${leftovers[@]}" || fail "could not remove the files of stopped sockets"
+fi
+# Masking keeps a service from starting again. It comes after the stop, because systemd
+# forgets how to stop a masked service. An alias is only another name for a listed unit.
+# A name with nothing after the @ is a template. Masking it, under each of its names, stops
+# new units from being made from it. Most units are in both lists.
+masked=()
+while read -r unit state _; do
+  [[ -n "$unit" && "$state" != not-found ]] || continue
+  [[ "$state" != alias || "$unit" == *@.* ]] || continue
+  if matches "$unit" "${unneeded[@]}" && ! matches "$unit" "${masked[@]}"; then
+    masked+=("$unit")
+  fi
+done <<<"$loaded"$'\n'"$installed"
+if ((${#masked[@]})); then
+  as_root /usr/bin/systemctl mask --runtime "${masked[@]}" || fail "could not keep the unneeded services from starting"
+fi
+for unit in "${units[@]}"; do
+  active_state="$(systemctl show -P ActiveState "$unit")" || fail "could not verify $unit stopped"
+  [[ "$active_state" == inactive || "$active_state" == failed ]] || fail "$unit is still $active_state"
+done
+for unit in "${masked[@]}"; do
+  # Only a unit made from a template has a state, so this asks about one that isn't in use.
+  [[ "$(systemctl show -P LoadState "${unit/@./@lockdown.}")" == masked ]] || fail "$unit can still be started"
+done
+
+# Anything else that runs as root, or that this user can connect to, is unknown.
+unexpected=()
+running="$(systemctl list-units --all --full --plain --no-legend --type=service,timer)" || fail "could not list the services that still run"
+# Services of another user can have root processes too. The slashes keep one unit's name
+# from matching the end of another's.
+root_groups="$(ps -ww -eo euid=,cgroup= | awk '$1 == 0 { print $2 "/" }')" || fail "could not list the root processes"
+[[ "$running" == *systemd-journald.service* && "$root_groups" == */systemd-journald.service/* ]] || fail "could not list the services that still run"
+while read -r unit _ state sub _; do
+  [[ "$state" != inactive && "$state" != failed ]] || continue
+  ! matches "$unit" "${allowed_services[@]}" || continue
+  if [[ "$unit" == *.service && "$root_groups" != *"/$unit/"* ]]; then
+    # A service that did its work at boot counts as active, but nothing runs.
+    [[ "$sub" != exited ]] || continue
+    user="$(systemctl show -P User "$unit")" || fail "could not find the user of $unit"
+    [[ -z "$user" || "$user" == root || "$user" == 0 ]] || continue
+  fi
+  unexpected+=("$unit")
+done <<<"$running"
+# Root lists the sockets, because the user can't look into every folder. The user then
+# tests each one, which covers modes, groups, ACLs and the folders above it. A name can have
+# spaces and line breaks, so a null character ends each one.
+mapfile -d '' sockets < <(as_root /usr/bin/find /run -ignore_readdir_race -type s -print0)
+wait "$!" || fail "could not list the sockets in /run"
+[[ " ${sockets[*]} " == *" /run/dbus/system_bus_socket "* ]] || fail "could not list the sockets in /run"
+for socket in "${sockets[@]}"; do
+  [[ -w "$socket" ]] || continue
+  ! is_allowed_socket "$socket" || continue
+  # The user's own services have their sockets here. Another user's socket doesn't belong here.
+  [[ "$socket" != "/run/user/$UID/"* || ! -O "$socket" ]] || continue
+  unexpected+=("${socket//$'\n'/\\n}")
+done
+if ((${#unexpected[@]})); then
+  names="$(printf ', %s' "${unexpected[@]}")"
+  fail "there are root services, timers or open sockets that the lockdown doesn't know: ${names:2}"
+fi
+
 # Root lists the user's rules, because a failed listing by the user proves nothing.
 # shellcheck disable=SC2016 # bash -c expands it
 rules="$(as_root /usr/bin/bash -c '/usr/bin/truncate -s 0 /etc/sudoers.d/runner; /usr/bin/sudo -n -l -U "$1"' _ "$(id -un)" 2>&1)" || true
 [[ "$rules" == *"is not allowed to run sudo"* ]] || fail "sudo still works"
 
-echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, write access to the runner's program files and to system folders, root rights of the FUSE mount programs, and sudo are closed."
+echo "Runner locked down: process memory, core dumps, .NET diagnostics, container daemons, unneeded root services, write access to the runner's program files and to system folders, root rights of the FUSE mount programs, and sudo are closed."
