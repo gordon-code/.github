@@ -59,7 +59,7 @@ jobs:
     env:
       WRITABLE_FOLDERS: /usr/share /usr/share/dbus-1/system-services /usr/local/bin /opt
       ALLOWED_SERVICES: dbus-broker.service dbus.service egress-dns-resolver.service egress-outbound-proxy.service hosted-compute-agent.service systemd-hostnamed.service systemd-journald.service systemd-logind.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service systemd-tmpfiles-clean.service systemd-udevd.service systemd-userdbd.service walinuxagent.service
-      ALLOWED_SOCKETS: ^/run/(dbus/system_bus_socket|dhcpcd/[^/]+\.unpriv\.sock|systemd/notify|systemd/journal/(dev-log|socket|stdout)|(systemd(/[^/]+)?|udev)/io\.systemd\.[^/]+)$
+      ALLOWED_SOCKETS: ^/run/(dbus/system_bus_socket|dhcpcd/[^/]+\.unpriv\.sock|systemd/notify|systemd/journal/(dev-log|socket|stdout|io\.systemd\.journal)|systemd/io\.systemd\.(Hostname|Login|Manager|Network)|systemd/resolve/io\.systemd\.Resolve(\.Monitor)?|systemd/userdb/io\.systemd\.(DropIn|DynamicUser|Multiplexer)|udev/io\.systemd\.Udev)$
     strategy:
       fail-fast: false
       matrix:
@@ -182,6 +182,12 @@ jobs:
             export LC_ALL=C
             { : < /proc/$worker/mem && echo open; } > '$RUNNER_TEMP/memory' 2>&1"; } &> "$RUNNER_TEMP/memory.log" &
 
+      # A timer may have just fired a one-time root service right before the lockdown runs.
+      - name: Start a timer-triggered root service
+        run: |
+          sudo systemd-run --on-active=0 --timer-property=OnUnitActiveSec=1h --unit=timer-fired /usr/bin/sleep infinity
+          timeout 10 bash -c 'until systemctl is-active --quiet timer-fired.service; do sleep 0.1; done'
+
       - name: Run the action
         uses: $/actions/lockdown-runner
 
@@ -227,6 +233,13 @@ jobs:
             [[ "$state" == masked || "$state" == not-found ]]
             must_fail systemctl is-active "$unit.service"
           done
+          for unit in systemd-ask-password systemd-creds systemd-factory-reset systemd-mountfsd systemd-nsresourced; do
+            state="$(systemctl show -P LoadState "$unit.socket")"
+            echo "$unit.socket: $state"
+            [[ "$state" == masked || "$state" == not-found ]]
+            must_fail systemctl is-active "$unit.socket"
+          done
+          must_fail systemctl is-active timer-fired.service
           [[ -z "$(systemctl list-units --plain --no-legend --type=timer)" ]]
           # find can't look into every folder, but then the user can't reach the sockets there either.
           sockets="$(find /run -type s -writable ! \( -path "/run/user/$UID/*" -user "$UID" \) 2> /dev/null || true)"
@@ -452,6 +465,7 @@ jobs:
           - non-root service with root process
           - broken service listing
           - broken socket listing
+          - unknown io.systemd socket
           - nested io.systemd socket
           - root socket in the user's folder
           - open socket with an unusual name
@@ -604,6 +618,14 @@ jobs:
               exec /usr/bin/real-find "$@"
               EOF
               sudo chmod 0755 /usr/bin/find
+          - case: unknown io.systemd socket
+            expected: "that the lockdown doesn't know: /run/systemd/io.systemd.extra"
+            sabotage: |
+              sudo python3 - <<'EOF'
+              import os, socket
+              socket.socket(socket.AF_UNIX).bind("/run/systemd/io.systemd.extra")
+              os.chmod("/run/systemd/io.systemd.extra", 0o666)
+              EOF
           - case: nested io.systemd socket
             expected: "that the lockdown doesn't know: /run/udev/sub/io.systemd.extra"
             sabotage: |

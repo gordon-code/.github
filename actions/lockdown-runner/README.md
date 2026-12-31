@@ -9,14 +9,15 @@ The runner images start root services that a job doesn't need. The action stops 
 | Purpose | Units |
 |---|---|
 | Containers (stopped, not masked) | `docker`, `containerd`, `podman` |
-| Scheduled work | `cron`, `unattended-upgrades`, `apport-autoreport.path`, and all active system timers (stopped, not masked) |
+| Scheduled work | `cron`, `unattended-upgrades`, `apport-autoreport.path`, all active system timers, and any non-allowed service a loaded timer started (stopped, not masked) |
 | Logins | `ssh`, `sshd-unix-local.socket`, `sshd-vsock.socket`, `getty@*` and its other name `autovt@*`, `serial-getty@*`, `accounts-daemon` |
 | Permissions | `polkit`, `polkit-agent-helper.socket` |
 | Packages and firmware | `snapd`, `lxd-installer.socket`, `packagekit`, `fwupd` |
 | Hardware and disks | `ModemManager`, `multipathd`, `iscsid`, `udisks2`, `upower`, `acpid` and `acpid.path`, `irqbalance`, `haveged` |
 | Virtual machine tools | `hv-*-daemon`, such as `hv-kvp-daemon`, `open-vm-tools`, `vgauth` |
 | Network extras | `netavark-dhcp-proxy`, `networkd-dispatcher`, `avahi-daemon`, `rpcbind`, `wpa_supplicant` |
-| Other | `php*-fpm`, `rsyslog` and `syslog.socket`, `chrony`, `systemd-fsckd`, `systemd-timedated`, `uuidd` |
+| systemd helpers | `systemd-ask-password.socket` and `systemd-ask-password@*`, `systemd-creds.socket` and `systemd-creds@*`, `systemd-factory-reset.socket` and `systemd-factory-reset@*`, `systemd-fsckd`, `systemd-importd`, `systemd-machined`, `systemd-mountfsd`, `systemd-nsresourced`, `systemd-timedated` |
+| Other | `php*-fpm`, `rsyslog` and `syslog.socket`, `chrony`, `uuidd` |
 
 Where a service also has a socket unit of the same name, that stops too. The system journal still works without `rsyslog`. Without `chrony`, nothing corrects the clock during the rest of the job, unless `systemd-timesyncd` runs.
 
@@ -35,8 +36,11 @@ Where a service also has a socket unit of the same name, that stops too. The sys
 | `/run/dbus/system_bus_socket` | D-Bus |
 | `/run/dhcpcd/*.unpriv.sock` | `dhcpcd` (unprivileged status socket) |
 | `/run/systemd/notify` | systemd |
-| `/run/systemd/journal/dev-log`, `socket` and `stdout` in the same folder | The system journal |
-| `io.systemd.*` in `/run/systemd`, one folder below it, and `/run/udev` | systemd, including its name resolver |
+| `/run/systemd/journal/dev-log`, `socket`, `stdout`, and `io.systemd.journal` | The system journal |
+| `/run/systemd/io.systemd.{Hostname,Login,Manager,Network}` | systemd and its allowed services |
+| `/run/systemd/resolve/io.systemd.Resolve` and `io.systemd.Resolve.Monitor` | `systemd-resolved` |
+| `/run/systemd/userdb/io.systemd.{DropIn,DynamicUser,Multiplexer}` | `systemd-userdbd` and systemd |
+| `/run/udev/io.systemd.Udev` | `systemd-udevd` |
 | Those in `/run/user/<user ID>` that belong to the job's user | The user's own services |
 
 Other `systemd-*` services, such as `systemd-machined`, aren't allowed.

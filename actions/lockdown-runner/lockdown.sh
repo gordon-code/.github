@@ -196,8 +196,12 @@ unneeded=(
   networkd-dispatcher.service open-vm-tools.service packagekit.service
   'php*-fpm.service' polkit-agent-helper.socket polkit.service rpcbind.service rpcbind.socket
   rsyslog.service 'serial-getty@*.service' snapd.service snapd.socket ssh.service ssh.socket
-  sshd-unix-local.socket sshd-vsock.socket syslog.socket systemd-fsckd.service
-  systemd-fsckd.socket systemd-timedated.service udisks2.service
+  sshd-unix-local.socket sshd-vsock.socket syslog.socket systemd-ask-password.socket
+  'systemd-ask-password@*.service' systemd-creds.socket 'systemd-creds@*.service'
+  systemd-factory-reset.socket 'systemd-factory-reset@*.service' systemd-fsckd.service
+  systemd-fsckd.socket systemd-importd.service systemd-importd.socket systemd-machined.service
+  systemd-machined.socket systemd-mountfsd.service systemd-mountfsd.socket
+  systemd-nsresourced.service systemd-nsresourced.socket systemd-timedated.service udisks2.service
   unattended-upgrades.service upower.service uuidd.service uuidd.socket vgauth.service
   wpa_supplicant.service
 )
@@ -211,17 +215,21 @@ allowed_services=(
   systemd-timesyncd.service systemd-tmpfiles-clean.service systemd-udevd.service
   systemd-userdbd.service walinuxagent.service
 )
-# The sockets of D-Bus, dhcpcd's unprivileged status socket, and systemd.
-# Matched strictly so wildcards cannot cross '/'.
+# The exact sockets of D-Bus, dhcpcd's unprivileged status socket, and the allowed systemd services.
 is_allowed_socket() {
   local path="$1"
   case "$path" in
-    /run/dbus/system_bus_socket | /run/systemd/notify | /run/systemd/journal/dev-log | /run/systemd/journal/socket | /run/systemd/journal/stdout)
+    /run/dbus/system_bus_socket | \
+    /run/systemd/notify | \
+    /run/systemd/journal/dev-log | /run/systemd/journal/socket | /run/systemd/journal/stdout | /run/systemd/journal/io.systemd.journal | \
+    /run/systemd/io.systemd.Hostname | /run/systemd/io.systemd.Login | /run/systemd/io.systemd.Manager | /run/systemd/io.systemd.Network | \
+    /run/systemd/resolve/io.systemd.Resolve | /run/systemd/resolve/io.systemd.Resolve.Monitor | \
+    /run/systemd/userdb/io.systemd.DropIn | /run/systemd/userdb/io.systemd.DynamicUser | /run/systemd/userdb/io.systemd.Multiplexer | \
+    /run/udev/io.systemd.Udev)
       return 0
       ;;
   esac
-  [[ "$path" =~ ^/run/(systemd(/[^/]+)?|udev)/io\.systemd\.[^/]+$ ]] ||
-    [[ "$path" =~ ^/run/dhcpcd/[^/]+\.unpriv\.sock$ ]]
+  [[ "$path" =~ ^/run/dhcpcd/[^/]+\.unpriv\.sock$ ]]
 }
 matches() {
   local name="$1" pattern
@@ -234,13 +242,25 @@ matches() {
 }
 loaded="$(systemctl list-units --all --full --plain --no-legend --type=service,socket,path,timer)" || fail "could not list the system services"
 installed="$(systemctl list-unit-files --full --no-legend --type=service,socket,path)" || fail "could not list the installed services"
-# Timers start more root services later, so all of them stop. Stop triggers
-# (sockets, paths, timers) before services so systemd does not cancel a socket stop
-# job or re-activate a service while stopping it.
+# Timers start more root services later, so all of them stop. Stop any non-allowed
+# service that a loaded timer triggers too, in case it just fired before the lockdown.
+# Stop triggers (sockets, paths, timers) before services so systemd does not cancel a
+# socket stop job or re-activate a service while stopping it.
 units=()
 triggers=()
 services=()
-while read -r unit _ state _; do
+timer_services=()
+while read -r unit load state _; do
+  if [[ "$unit" == *.timer && "$load" != not-found ]]; then
+    triggered="$(systemctl show -P Triggers "$unit")" || fail "could not inspect timer $unit"
+    read -ra triggered_units <<<"$triggered"
+    for svc in "${triggered_units[@]}"; do
+      [[ "$svc" == *.service ]] || continue
+      if ! matches "$svc" "${allowed_services[@]}" && ! matches "$svc" "${timer_services[@]}"; then
+        timer_services+=("$svc")
+      fi
+    done
+  fi
   [[ "$state" != inactive && "$state" != failed ]] || continue
   if [[ "$unit" == *.timer ]] || matches "$unit" "${unneeded[@]}"; then
     units+=("$unit")
@@ -251,6 +271,15 @@ while read -r unit _ state _; do
     fi
   fi
 done <<<"$loaded"
+if ((${#timer_services[@]})); then
+  while read -r unit _ state _; do
+    [[ "$state" != inactive && "$state" != failed ]] || continue
+    if matches "$unit" "${timer_services[@]}" && ! matches "$unit" "${units[@]}"; then
+      units+=("$unit")
+      services+=("$unit")
+    fi
+  done <<<"$loaded"
+fi
 if ((${#triggers[@]})); then
   as_root /usr/bin/systemctl stop "${triggers[@]}" || true
 fi
