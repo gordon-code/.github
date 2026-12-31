@@ -58,6 +58,8 @@ jobs:
     timeout-minutes: 5
     env:
       WRITABLE_FOLDERS: /usr/share /usr/share/dbus-1/system-services /usr/local/bin /opt
+      ALLOWED_SERVICES: dbus-broker.service dbus.service egress-dns-resolver.service egress-outbound-proxy.service hosted-compute-agent.service systemd-hostnamed.service systemd-journald.service systemd-logind.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service systemd-tmpfiles-clean.service systemd-udevd.service systemd-userdbd.service walinuxagent.service
+      ALLOWED_SOCKETS: ^/run/(dbus/system_bus_socket|dhcpcd/[^/]+\.unpriv\.sock|systemd/notify|systemd/journal/(dev-log|socket|stdout|io\.systemd\.journal)|systemd/io\.systemd\.(Hostname|Login|ManagedOOM|Manager|Network)|systemd/(netif|resolve\.hook)/io\.systemd\.Network|systemd/resolve/io\.systemd\.Resolve(\.Monitor)?|systemd/userdb/io\.systemd\.(DropIn|DynamicUser|Multiplexer)|udev/io\.systemd\.Udev)$
     strategy:
       fail-fast: false
       matrix:
@@ -111,13 +113,23 @@ jobs:
           done
           echo "This user can write to the runner's own files in $runner and $externals, and to $agent"
 
-          test -u /usr/bin/fusermount3
+          [[ "$(stat -c '%u %a' /usr/bin/fusermount3)" == "0 4755" ]]
           # On ubuntu-24.04, ntfs-3g doesn't have this bit.
-          if [[ "$(lsb_release -rs)" == 26.04 ]]; then test -u /usr/bin/ntfs-3g; fi
+          if [[ "$(lsb_release -rs)" == 26.04 ]]; then [[ "$(stat -c '%u %a' /usr/bin/ntfs-3g)" == "0 4755" ]]; fi
           echo "FUSE mount programs run as root for every user"
           # mount, umount and mount.cifs keep root rights, because fstab lets users mount nothing.
           test -r /etc/fstab
           if grep -v '^#' /etc/fstab | grep -w -e user -e users -e owner -e group; then exit 1; fi
+
+          script_services="$(sed -n '/^allowed_services=(/,/^)/p' actions/lockdown-runner/lockdown.sh | grep -oE '[A-Za-z0-9@._-]+\.service' | sort | xargs)"
+          [[ "$script_services" == "$ALLOWED_SERVICES" ]]
+          escaped_services="${ALLOWED_SERVICES//./\\.}"
+          allowed_services_re="^(${escaped_services// /|})$"
+
+          # A unit's processes are in a group with its name.
+          ps -ww -eo euid=,cgroup= | awk '$1 == 0' | grep -oP '/\K[^/]+\.service' | sort -u | tee "$RUNNER_TEMP/services-before"
+          grep -qvE "$allowed_services_re" "$RUNNER_TEMP/services-before"
+          echo "Root services that a job doesn't need are running"
           printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 
       # A read-only mount on /usr alone would leave the mount inside it writable.
@@ -136,12 +148,14 @@ jobs:
           sudo cp /usr/bin/fusermount3 /usr/bin/fusermount
           sudo chmod 4755 /usr/bin/fusermount
 
+      # The lockdown doesn't accept a root service or a socket in /run that it doesn't know,
+      # so this one runs as the job's user and has its socket somewhere else.
       - name: Open other ways into Docker
         run: |
-          sudo systemd-run --socket-property=ListenStream=/run/second-docker.sock \
+          sudo systemd-run --uid="$(id -un)" --socket-property=ListenStream="$RUNNER_TEMP/second-docker.sock" \
             --socket-property=SocketMode=0666 \
             /usr/lib/systemd/systemd-socket-proxyd /run/docker.sock
-          docker -H unix:///run/second-docker.sock version --format '{{.Server.Version}}'
+          docker -H "unix://$RUNNER_TEMP/second-docker.sock" version --format '{{.Server.Version}}'
 
           python3 - "$RUNNER_TEMP/connection" &> "$RUNNER_TEMP/connection.log" <<'EOF' &
           import pathlib, socket, sys
@@ -159,13 +173,20 @@ jobs:
           timeout 10 bash -c 'until grep -qsx open "$RUNNER_TEMP/connection"; do sleep 0.1; done'
 
       # sudo is gone after the lockdown, so a root process started now makes the later attempt.
+      # It isn't a service, because the lockdown would refuse one that it doesn't know.
       - name: Leave a root process that tries the runner's memory later
         run: |
           worker="$(pgrep -x Runner.Worker)"
-          sudo systemd-run bash -c "
+          { sudo bash -c "
             until [[ -e '$RUNNER_TEMP/try' ]]; do sleep 0.1; done
             export LC_ALL=C
-            { : < /proc/$worker/mem && echo open; } > '$RUNNER_TEMP/memory' 2>&1"
+            { : < /proc/$worker/mem && echo open; } > '$RUNNER_TEMP/memory' 2>&1"; } &> "$RUNNER_TEMP/memory.log" &
+
+      # A timer may have just fired a one-time root service right before the lockdown runs.
+      - name: Start a timer-triggered root service
+        run: |
+          sudo systemd-run --on-active=0 --timer-property=OnUnitActiveSec=1h --unit=timer-fired /usr/bin/sleep infinity
+          timeout 10 bash -c 'until systemctl is-active --quiet timer-fired.service; do sleep 0.1; done'
 
       - name: Run the action
         uses: $/actions/lockdown-runner
@@ -180,7 +201,7 @@ jobs:
           }
           must_fail sudo -n true
           must_fail docker version
-          must_fail docker -H unix:///run/second-docker.sock version
+          must_fail docker -H "unix://$RUNNER_TEMP/second-docker.sock" version
           must_fail systemctl --no-ask-password start docker
           # shellcheck disable=SC2016 # bash -c expands it; the runner's older ShellCheck flags this
           timeout 10 bash -c 'until grep -qx closed "$RUNNER_TEMP/connection"; do sleep 0.1; done'
@@ -197,6 +218,33 @@ jobs:
             must_fail touch "$dir/new-file" 2> "$RUNNER_TEMP/touch.log"
             grep "Read-only file system" "$RUNNER_TEMP/touch.log"
           done
+
+          escaped_services="${ALLOWED_SERVICES//./\\.}"
+          allowed_services_re="^(${escaped_services// /|})$"
+          ps -ww -eo euid=,cgroup= | awk '$1 == 0' | grep -oP '/\K[^/]+\.service' | sort -u | tee "$RUNNER_TEMP/services-after"
+          grep -qx systemd-journald.service "$RUNNER_TEMP/services-after"
+          must_fail grep -vE "$allowed_services_re" "$RUNNER_TEMP/services-after"
+          while read -r unit; do
+            [[ "$unit" =~ $allowed_services_re ]] || must_fail systemctl is-active "$unit"
+          done < "$RUNNER_TEMP/services-before"
+          for unit in cron ModemManager multipathd netavark-dhcp-proxy networkd-dispatcher udisks2 haveged ssh acpid irqbalance snapd uuidd polkit systemd-localed systemd-machined getty@selftest autovt@selftest serial-getty@selftest; do
+            state="$(systemctl show -P LoadState "$unit.service")"
+            echo "$unit: $state"
+            [[ "$state" == masked || "$state" == not-found ]]
+            must_fail systemctl is-active "$unit.service"
+          done
+          for unit in systemd-ask-password systemd-creds systemd-factory-reset systemd-mountfsd systemd-nsresourced; do
+            state="$(systemctl show -P LoadState "$unit.socket")"
+            echo "$unit.socket: $state"
+            [[ "$state" == masked || "$state" == not-found ]]
+            must_fail systemctl is-active "$unit.socket"
+          done
+          must_fail systemctl is-active timer-fired.service
+          [[ -z "$(systemctl list-units --plain --no-legend --type=timer)" ]]
+          # find can't look into every folder, but then the user can't reach the sockets there either.
+          sockets="$(find /run -type s -writable ! \( -path "/run/user/$UID/*" -user "$UID" \) 2> /dev/null || true)"
+          grep -x /run/dbus/system_bus_socket <<<"$sockets"
+          must_fail grep -vE "$ALLOWED_SOCKETS" <<<"$sockets"
 
           cwd="/proc/$(pgrep -x Runner.Worker)/cwd"
           [[ "$(readlink "$cwd")" == "$RUNNER/bin" ]]
@@ -261,9 +309,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     env:
-      ROOT_PROGRAMS: bash chattr chmod chown env false find mount sudo sysctl systemctl true truncate
+      ROOT_PROGRAMS: bash chattr chmod chown env false find mount rm sudo sysctl systemctl true truncate
       # The script finds these by name. It sets PATH once for all of them, so the list doesn't have to be complete.
-      USER_PROGRAMS: awk grep id lsattr namei pgrep readlink stat uname
+      USER_PROGRAMS: awk grep id lsattr namei pgrep ps readlink stat uname
     # Once the stand-ins are in place, steps would find them first too, so they need full paths.
     defaults:
       run:
@@ -408,6 +456,19 @@ jobs:
           - broken memory probe
           - core dumps
           - second Docker daemon
+          - extra root service
+          - extra root service with an open socket
+          - extra systemd service
+          - unstopped service
+          - unmasked service
+          - active timer
+          - non-root service with root process
+          - broken service listing
+          - broken socket listing
+          - unknown io.systemd socket
+          - nested io.systemd socket
+          - root socket in the user's folder
+          - open socket with an unusual name
           - diagnostics outside tmp
           - open diagnostics connection
           - moved diagnostics socket
@@ -495,6 +556,103 @@ jobs:
                 --containerd /run/containerd/containerd.sock --bridge none --iptables=false --ip6tables=false \
                 --data-root /var/lib/second-docker --exec-root /run/second-docker --pidfile /run/second-docker.pid
               timeout 30 bash -c 'until docker -H unix:///run/second-docker.sock version; do sleep 0.5; done'
+          - case: extra root service
+            expected: "that the lockdown doesn't know: extra-root.service"
+            sabotage: sudo systemd-run --unit=extra-root sleep infinity
+          - case: extra root service with an open socket
+            expected: "that the lockdown doesn't know: extra-socket.service, /run/extra.sock"
+            sabotage: |
+              sudo tee /run/extra-socket.py <<'EOF'
+              import os, signal, socket
+              listener = socket.socket(socket.AF_UNIX)
+              listener.bind("/run/extra.sock")
+              os.chmod("/run/extra.sock", 0o666)
+              listener.listen()
+              signal.pause()
+              EOF
+              sudo systemd-run --unit=extra-socket /usr/bin/python3 /run/extra-socket.py
+              timeout 10 bash -c 'until [[ -w /run/extra.sock ]]; do sleep 0.1; done'
+          - case: extra systemd service
+            expected: "that the lockdown doesn't know: systemd-extra.service"
+            sabotage: sudo systemd-run --unit=systemd-extra sleep infinity
+          - case: unstopped service
+            expected: is still active
+            sabotage: |
+              sudo mv /usr/bin/systemctl /usr/bin/real-systemctl
+              sudo tee /usr/bin/systemctl <<'EOF'
+              #!/usr/bin/bash
+              [[ "$1" != stop || " $* " != *" cron.service "* ]] || exit 0
+              exec /usr/bin/real-systemctl "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/systemctl
+          - case: unmasked service
+            expected: can still be started
+            sabotage: |
+              sudo mv /usr/bin/systemctl /usr/bin/real-systemctl
+              sudo tee /usr/bin/systemctl <<'EOF'
+              #!/usr/bin/bash
+              [[ "$1" != mask ]] || exit 0
+              exec /usr/bin/real-systemctl "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/systemctl
+          - case: active timer
+            expected: "that the lockdown doesn't know: extra-timer.timer"
+            sabotage: |
+              sudo systemd-run --on-active=1h --unit=extra-timer /usr/bin/true
+              sed -i 's#if \[\[ "$unit" == \*\.timer \]\]#if [[ "$unit" == *.timer \&\& "$unit" != extra-timer.timer ]]#' actions/lockdown-runner/lockdown.sh
+          - case: non-root service with root process
+            expected: "that the lockdown doesn't know: nonroot-with-root.service"
+            sabotage: |
+              sudo systemd-run --unit=nonroot-with-root --property=User=runner sleep infinity
+              sudo bash -c 'sleep infinity </dev/null >/dev/null 2>&1 & echo $! > /sys/fs/cgroup/system.slice/nonroot-with-root.service/cgroup.procs'
+          - case: broken service listing
+            expected: could not list the services that still run
+            sabotage: sudo ln -sf true /usr/bin/ps
+          - case: broken socket listing
+            expected: could not list the sockets in /run
+            sabotage: |
+              sudo mv /usr/bin/find /usr/bin/real-find
+              sudo tee /usr/bin/find <<'EOF'
+              #!/usr/bin/bash
+              [[ "$1" != /run ]] || exit 0
+              exec /usr/bin/real-find "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/find
+          - case: unknown io.systemd socket
+            expected: "that the lockdown doesn't know: /run/systemd/io.systemd.extra"
+            sabotage: |
+              sudo python3 - <<'EOF'
+              import os, socket
+              socket.socket(socket.AF_UNIX).bind("/run/systemd/io.systemd.extra")
+              os.chmod("/run/systemd/io.systemd.extra", 0o666)
+              EOF
+          - case: nested io.systemd socket
+            expected: "that the lockdown doesn't know: /run/udev/sub/io.systemd.extra"
+            sabotage: |
+              sudo mkdir -p /run/udev/sub
+              sudo python3 - <<'EOF'
+              import os, socket
+              socket.socket(socket.AF_UNIX).bind("/run/udev/sub/io.systemd.extra")
+              os.chmod("/run/udev/sub/io.systemd.extra", 0o666)
+              EOF
+          # The socket files stay after the program ends.
+          - case: root socket in the user's folder
+            expected: "that the lockdown doesn't know: /run/user/"
+            sabotage: |
+              sudo install -d -m 0700 -o "$UID" "/run/user/$UID"
+              sudo python3 - "/run/user/$UID/extra.sock" <<'EOF'
+              import os, socket, sys
+              socket.socket(socket.AF_UNIX).bind(sys.argv[1])
+              os.chmod(sys.argv[1], 0o666)
+              EOF
+          - case: open socket with an unusual name
+            expected: 'that the lockdown doesn''t know: /run/extra\n.sock '
+            sabotage: |
+              sudo python3 - <<'EOF'
+              import os, socket
+              socket.socket(socket.AF_UNIX).bind("/run/extra\n.sock ")
+              os.chmod("/run/extra\n.sock ", 0o666)
+              EOF
           - case: diagnostics outside tmp
             expected: a .NET diagnostics socket is outside /tmp
             sabotage: |
