@@ -251,10 +251,20 @@ while read -r unit _ state _; do
   fi
 done <<<"$loaded"
 if ((${#triggers[@]})); then
-  as_root /usr/bin/systemctl stop "${triggers[@]}" || fail "could not stop the unneeded triggers"
+  as_root /usr/bin/systemctl stop "${triggers[@]}" || true
 fi
 if ((${#services[@]})); then
-  as_root /usr/bin/systemctl stop "${services[@]}" || fail "could not stop the unneeded services"
+  as_root /usr/bin/systemctl stop "${services[@]}" || true
+fi
+# Retry any unit whose stop job systemd canceled during a concurrent activation race;
+# the ActiveState check below fails closed if anything is still active.
+still_active=()
+for unit in "${units[@]}"; do
+  active_state="$(systemctl show -P ActiveState "$unit")" || fail "could not verify $unit stopped"
+  [[ "$active_state" == inactive || "$active_state" == failed ]] || still_active+=("$unit")
+done
+if ((${#still_active[@]})); then
+  as_root /usr/bin/systemctl stop "${still_active[@]}" || fail "could not stop the unneeded services"
 fi
 # A stopped socket unit leaves its file behind, which would look like an open socket.
 leftovers=()
