@@ -59,7 +59,7 @@ jobs:
     env:
       WRITABLE_FOLDERS: /usr/share /usr/share/dbus-1/system-services /usr/local/bin /opt
       ALLOWED_SERVICES: ^(dbus|dbus-broker|egress-dns-resolver|egress-outbound-proxy|hosted-compute-agent|systemd-(hostnamed|journald|logind|networkd|resolved|timesyncd|tmpfiles-clean|udevd|userdbd)|walinuxagent)\.service$
-      ALLOWED_SOCKETS: ^/run/(dbus/system_bus_socket|systemd/notify|systemd/journal/(dev-log|socket|stdout)|(systemd|udev)/(.+/)?io\.systemd\..+)$
+      ALLOWED_SOCKETS: ^/run/(dbus/system_bus_socket|dhcpcd/[^/]+\.unpriv\.sock|systemd/notify|systemd/journal/(dev-log|socket|stdout)|(systemd(/[^/]+)?|udev)/io\.systemd\.[^/]+)$
     strategy:
       fail-fast: false
       matrix:

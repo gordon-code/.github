@@ -192,10 +192,11 @@ unneeded=(
   apport-autoreport.path 'autovt@*.service' avahi-daemon.service avahi-daemon.socket
   chrony.service cron.service fwupd.service 'getty@*.service' haveged.service 'hv-*-daemon.service'
   irqbalance.service iscsid.service iscsid.socket lxd-installer.socket multipathd.service
-  multipathd.socket networkd-dispatcher.service open-vm-tools.service packagekit.service
+  multipathd.socket netavark-dhcp-proxy.service netavark-dhcp-proxy.socket
+  networkd-dispatcher.service open-vm-tools.service packagekit.service
   'php*-fpm.service' polkit-agent-helper.socket polkit.service rpcbind.service rpcbind.socket
   rsyslog.service 'serial-getty@*.service' snapd.service snapd.socket ssh.service ssh.socket
-  sshd-unix-local.socket sshd-vsock.socket syslog.socket udisks2.service
+  sshd-unix-local.socket sshd-vsock.socket syslog.socket systemd-timedated.service udisks2.service
   unattended-upgrades.service upower.service uuidd.service uuidd.socket vgauth.service
   wpa_supplicant.service
 )
@@ -217,7 +218,8 @@ is_allowed_socket() {
       return 0
       ;;
   esac
-  [[ "$path" =~ ^/run/(systemd(/[^/]+)?|udev)/io\.systemd\.[^/]+$ ]]
+  [[ "$path" =~ ^/run/(systemd(/[^/]+)?|udev)/io\.systemd\.[^/]+$ ]] ||
+    [[ "$path" =~ ^/run/dhcpcd/[^/]+\.unpriv\.sock$ ]]
 }
 matches() {
   local name="$1" pattern
@@ -251,9 +253,13 @@ for unit in docker.socket podman.socket "${units[@]}"; do
       /run/*' (Stream)' | /run/*' (Datagram)' | /run/*' (SequentialPacket)')
         leftovers+=("${path% (*)}")
         ;;
+      'Stream: /run/'* | 'Datagram: /run/'* | 'SequentialPacket: /run/'*)
+        leftovers+=("${path#*: }")
+        ;;
     esac
   done <<<"$paths"
 done
+[[ ! -S /run/multipathd.socket ]] || leftovers+=(/run/multipathd.socket)
 if ((${#leftovers[@]})); then
   as_root /usr/bin/rm -f -- "${leftovers[@]}" || fail "could not remove the files of stopped sockets"
 fi
