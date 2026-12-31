@@ -222,7 +222,8 @@ is_allowed_socket() {
     /run/dbus/system_bus_socket | \
     /run/systemd/notify | \
     /run/systemd/journal/dev-log | /run/systemd/journal/socket | /run/systemd/journal/stdout | /run/systemd/journal/io.systemd.journal | \
-    /run/systemd/io.systemd.Hostname | /run/systemd/io.systemd.Login | /run/systemd/io.systemd.Manager | /run/systemd/io.systemd.Network | \
+    /run/systemd/io.systemd.Hostname | /run/systemd/io.systemd.Login | /run/systemd/io.systemd.ManagedOOM | /run/systemd/io.systemd.Manager | /run/systemd/io.systemd.Network | \
+    /run/systemd/netif/io.systemd.Network | /run/systemd/resolve.hook/io.systemd.Network | \
     /run/systemd/resolve/io.systemd.Resolve | /run/systemd/resolve/io.systemd.Resolve.Monitor | \
     /run/systemd/userdb/io.systemd.DropIn | /run/systemd/userdb/io.systemd.DynamicUser | /run/systemd/userdb/io.systemd.Multiplexer | \
     /run/udev/io.systemd.Udev)

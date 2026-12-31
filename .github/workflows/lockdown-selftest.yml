@@ -59,7 +59,7 @@ jobs:
     env:
       WRITABLE_FOLDERS: /usr/share /usr/share/dbus-1/system-services /usr/local/bin /opt
       ALLOWED_SERVICES: dbus-broker.service dbus.service egress-dns-resolver.service egress-outbound-proxy.service hosted-compute-agent.service systemd-hostnamed.service systemd-journald.service systemd-logind.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service systemd-tmpfiles-clean.service systemd-udevd.service systemd-userdbd.service walinuxagent.service
-      ALLOWED_SOCKETS: ^/run/(dbus/system_bus_socket|dhcpcd/[^/]+\.unpriv\.sock|systemd/notify|systemd/journal/(dev-log|socket|stdout|io\.systemd\.journal)|systemd/io\.systemd\.(Hostname|Login|Manager|Network)|systemd/resolve/io\.systemd\.Resolve(\.Monitor)?|systemd/userdb/io\.systemd\.(DropIn|DynamicUser|Multiplexer)|udev/io\.systemd\.Udev)$
+      ALLOWED_SOCKETS: ^/run/(dbus/system_bus_socket|dhcpcd/[^/]+\.unpriv\.sock|systemd/notify|systemd/journal/(dev-log|socket|stdout|io\.systemd\.journal)|systemd/io\.systemd\.(Hostname|Login|ManagedOOM|Manager|Network)|systemd/(netif|resolve\.hook)/io\.systemd\.Network|systemd/resolve/io\.systemd\.Resolve(\.Monitor)?|systemd/userdb/io\.systemd\.(DropIn|DynamicUser|Multiplexer)|udev/io\.systemd\.Udev)$
     strategy:
       fail-fast: false
       matrix:

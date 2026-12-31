@@ -37,7 +37,8 @@ Where a service also has a socket unit of the same name, that stops too. The sys
 | `/run/dhcpcd/*.unpriv.sock` | `dhcpcd` (unprivileged status socket) |
 | `/run/systemd/notify` | systemd |
 | `/run/systemd/journal/dev-log`, `socket`, `stdout`, and `io.systemd.journal` | The system journal |
-| `/run/systemd/io.systemd.{Hostname,Login,Manager,Network}` | systemd and its allowed services |
+| `/run/systemd/io.systemd.{Hostname,Login,ManagedOOM,Manager,Network}` | systemd and its allowed services |
+| `/run/systemd/{netif,resolve.hook}/io.systemd.Network` | `systemd-networkd` |
 | `/run/systemd/resolve/io.systemd.Resolve` and `io.systemd.Resolve.Monitor` | `systemd-resolved` |
 | `/run/systemd/userdb/io.systemd.{DropIn,DynamicUser,Multiplexer}` | `systemd-userdbd` and systemd |
 | `/run/udev/io.systemd.Udev` | `systemd-udevd` |
