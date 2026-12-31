@@ -196,7 +196,8 @@ unneeded=(
   networkd-dispatcher.service open-vm-tools.service packagekit.service
   'php*-fpm.service' polkit-agent-helper.socket polkit.service rpcbind.service rpcbind.socket
   rsyslog.service 'serial-getty@*.service' snapd.service snapd.socket ssh.service ssh.socket
-  sshd-unix-local.socket sshd-vsock.socket syslog.socket systemd-timedated.service udisks2.service
+  sshd-unix-local.socket sshd-vsock.socket syslog.socket systemd-fsckd.service
+  systemd-fsckd.socket systemd-timedated.service udisks2.service
   unattended-upgrades.service upower.service uuidd.service uuidd.socket vgauth.service
   wpa_supplicant.service
 )
@@ -232,16 +233,28 @@ matches() {
 }
 loaded="$(systemctl list-units --all --full --plain --no-legend --type=service,socket,path,timer)" || fail "could not list the system services"
 installed="$(systemctl list-unit-files --full --no-legend --type=service,socket,path)" || fail "could not list the installed services"
-# Timers start more root services later, so all of them stop.
+# Timers start more root services later, so all of them stop. Stop triggers
+# (sockets, paths, timers) before services so systemd does not cancel a socket stop
+# job or re-activate a service while stopping it.
 units=()
+triggers=()
+services=()
 while read -r unit _ state _; do
   [[ "$state" != inactive && "$state" != failed ]] || continue
   if [[ "$unit" == *.timer ]] || matches "$unit" "${unneeded[@]}"; then
     units+=("$unit")
+    if [[ "$unit" == *.service ]]; then
+      services+=("$unit")
+    else
+      triggers+=("$unit")
+    fi
   fi
 done <<<"$loaded"
-if ((${#units[@]})); then
-  as_root /usr/bin/systemctl stop "${units[@]}" || fail "could not stop the unneeded services"
+if ((${#triggers[@]})); then
+  as_root /usr/bin/systemctl stop "${triggers[@]}" || fail "could not stop the unneeded triggers"
+fi
+if ((${#services[@]})); then
+  as_root /usr/bin/systemctl stop "${services[@]}" || fail "could not stop the unneeded services"
 fi
 # A stopped socket unit leaves its file behind, which would look like an open socket.
 leftovers=()
