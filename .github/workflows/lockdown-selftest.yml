@@ -58,7 +58,7 @@ jobs:
     timeout-minutes: 5
     env:
       WRITABLE_FOLDERS: /usr/share /usr/share/dbus-1/system-services /usr/local/bin /opt
-      ALLOWED_SERVICES: ^(dbus|dbus-broker|egress-dns-resolver|egress-outbound-proxy|hosted-compute-agent|systemd-(hostnamed|journald|logind|networkd|resolved|timesyncd|tmpfiles-clean|udevd|userdbd)|walinuxagent)\.service$
+      ALLOWED_SERVICES: dbus-broker.service dbus.service egress-dns-resolver.service egress-outbound-proxy.service hosted-compute-agent.service systemd-hostnamed.service systemd-journald.service systemd-logind.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service systemd-tmpfiles-clean.service systemd-udevd.service systemd-userdbd.service walinuxagent.service
       ALLOWED_SOCKETS: ^/run/(dbus/system_bus_socket|dhcpcd/[^/]+\.unpriv\.sock|systemd/notify|systemd/journal/(dev-log|socket|stdout)|(systemd(/[^/]+)?|udev)/io\.systemd\.[^/]+)$
     strategy:
       fail-fast: false
@@ -113,17 +113,22 @@ jobs:
           done
           echo "This user can write to the runner's own files in $runner and $externals, and to $agent"
 
-          test -u /usr/bin/fusermount3
+          [[ "$(stat -c '%u %a' /usr/bin/fusermount3)" == "0 4755" ]]
           # On ubuntu-24.04, ntfs-3g doesn't have this bit.
-          if [[ "$(lsb_release -rs)" == 26.04 ]]; then test -u /usr/bin/ntfs-3g; fi
+          if [[ "$(lsb_release -rs)" == 26.04 ]]; then [[ "$(stat -c '%u %a' /usr/bin/ntfs-3g)" == "0 4755" ]]; fi
           echo "FUSE mount programs run as root for every user"
           # mount, umount and mount.cifs keep root rights, because fstab lets users mount nothing.
           test -r /etc/fstab
           if grep -v '^#' /etc/fstab | grep -w -e user -e users -e owner -e group; then exit 1; fi
 
+          script_services="$(sed -n '/^allowed_services=(/,/^)/p' actions/lockdown-runner/lockdown.sh | grep -oE '[A-Za-z0-9@._-]+\.service' | sort | xargs)"
+          [[ "$script_services" == "$ALLOWED_SERVICES" ]]
+          escaped_services="${ALLOWED_SERVICES//./\\.}"
+          allowed_services_re="^(${escaped_services// /|})$"
+
           # A unit's processes are in a group with its name.
           ps -ww -eo euid=,cgroup= | awk '$1 == 0' | grep -oP '/\K[^/]+\.service' | sort -u | tee "$RUNNER_TEMP/services-before"
-          grep -qvE "$ALLOWED_SERVICES" "$RUNNER_TEMP/services-before"
+          grep -qvE "$allowed_services_re" "$RUNNER_TEMP/services-before"
           echo "Root services that a job doesn't need are running"
           printf '%s\n' "TOP=$top" "RUNNER=$runner" "EXTERNALS=$externals" "AGENT=$agent" >> "$GITHUB_ENV"
 
@@ -208,13 +213,15 @@ jobs:
             grep "Read-only file system" "$RUNNER_TEMP/touch.log"
           done
 
+          escaped_services="${ALLOWED_SERVICES//./\\.}"
+          allowed_services_re="^(${escaped_services// /|})$"
           ps -ww -eo euid=,cgroup= | awk '$1 == 0' | grep -oP '/\K[^/]+\.service' | sort -u | tee "$RUNNER_TEMP/services-after"
           grep -qx systemd-journald.service "$RUNNER_TEMP/services-after"
-          must_fail grep -vE "$ALLOWED_SERVICES" "$RUNNER_TEMP/services-after"
+          must_fail grep -vE "$allowed_services_re" "$RUNNER_TEMP/services-after"
           while read -r unit; do
-            [[ "$unit" =~ $ALLOWED_SERVICES ]] || must_fail systemctl is-active "$unit"
+            [[ "$unit" =~ $allowed_services_re ]] || must_fail systemctl is-active "$unit"
           done < "$RUNNER_TEMP/services-before"
-          for unit in cron ModemManager multipathd networkd-dispatcher udisks2 haveged ssh acpid irqbalance snapd uuidd polkit getty@selftest autovt@selftest serial-getty@selftest; do
+          for unit in cron ModemManager multipathd netavark-dhcp-proxy networkd-dispatcher udisks2 haveged ssh acpid irqbalance snapd uuidd polkit systemd-localed systemd-machined getty@selftest autovt@selftest serial-getty@selftest; do
             state="$(systemctl show -P LoadState "$unit.service")"
             echo "$unit: $state"
             [[ "$state" == masked || "$state" == not-found ]]
@@ -439,6 +446,13 @@ jobs:
           - extra root service
           - extra root service with an open socket
           - extra systemd service
+          - unstopped service
+          - unmasked service
+          - active timer
+          - non-root service with root process
+          - broken service listing
+          - broken socket listing
+          - nested io.systemd socket
           - root socket in the user's folder
           - open socket with an unusual name
           - diagnostics outside tmp
@@ -547,6 +561,58 @@ jobs:
           - case: extra systemd service
             expected: "that the lockdown doesn't know: systemd-extra.service"
             sabotage: sudo systemd-run --unit=systemd-extra sleep infinity
+          - case: unstopped service
+            expected: is still active
+            sabotage: |
+              sudo mv /usr/bin/systemctl /usr/bin/real-systemctl
+              sudo tee /usr/bin/systemctl <<'EOF'
+              #!/usr/bin/bash
+              [[ "$1" != stop || " $* " != *" cron.service "* ]] || exit 0
+              exec /usr/bin/real-systemctl "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/systemctl
+          - case: unmasked service
+            expected: can still be started
+            sabotage: |
+              sudo mv /usr/bin/systemctl /usr/bin/real-systemctl
+              sudo tee /usr/bin/systemctl <<'EOF'
+              #!/usr/bin/bash
+              [[ "$1" != mask ]] || exit 0
+              exec /usr/bin/real-systemctl "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/systemctl
+          - case: active timer
+            expected: "that the lockdown doesn't know: extra-timer.timer"
+            sabotage: |
+              sudo systemd-run --on-active=1h --unit=extra-timer /usr/bin/true
+              sed -i 's#if \[\[ "$unit" == \*\.timer \]\]#if [[ "$unit" == *.timer \&\& "$unit" != extra-timer.timer ]]#' actions/lockdown-runner/lockdown.sh
+          - case: non-root service with root process
+            expected: "that the lockdown doesn't know: nonroot-with-root.service"
+            sabotage: |
+              sudo systemd-run --unit=nonroot-with-root --property=User=runner sleep infinity
+              sudo bash -c 'sleep infinity </dev/null >/dev/null 2>&1 & echo $! > /sys/fs/cgroup/system.slice/nonroot-with-root.service/cgroup.procs'
+          - case: broken service listing
+            expected: could not list the services that still run
+            sabotage: sudo ln -sf true /usr/bin/ps
+          - case: broken socket listing
+            expected: could not list the sockets in /run
+            sabotage: |
+              sudo mv /usr/bin/find /usr/bin/real-find
+              sudo tee /usr/bin/find <<'EOF'
+              #!/usr/bin/bash
+              [[ "$1" != /run ]] || exit 0
+              exec /usr/bin/real-find "$@"
+              EOF
+              sudo chmod 0755 /usr/bin/find
+          - case: nested io.systemd socket
+            expected: "that the lockdown doesn't know: /run/udev/sub/io.systemd.extra"
+            sabotage: |
+              sudo mkdir -p /run/udev/sub
+              sudo python3 - <<'EOF'
+              import os, socket
+              socket.socket(socket.AF_UNIX).bind("/run/udev/sub/io.systemd.extra")
+              os.chmod("/run/udev/sub/io.systemd.extra", 0o666)
+              EOF
           # The socket files stay after the program ends.
           - case: root socket in the user's folder
             expected: "that the lockdown doesn't know: /run/user/"

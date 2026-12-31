@@ -106,6 +106,18 @@ found=0
 pgrep -u 0 -x 'dockerd|containerd|podman|buildkitd|crio' >/dev/null || found=$?
 ((found == 1)) || fail "a container daemon is still running"
 
+# These can run as root for every user, to mount something on a folder that the user can
+# write to. The home folder above the runner is such a folder, and a mount on it would
+# cover the runner's folder. fusermount is a link to fusermount3, unless the older fuse
+# package is installed. mount, umount and mount.cifs can run as root too, but let users
+# mount only what /etc/fstab allows.
+for name in fusermount3 fusermount ntfs-3g; do
+  helper="/usr/bin/$name"
+  [[ -e "$helper" ]] || continue
+  as_root /usr/bin/chmod u-s "$helper" || fail "could not turn off mounts through $name"
+  [[ ! -u "$helper" ]] || fail "$name still runs as root"
+done
+
 # The job's user can write to the runner's files and to the agent that starts the runner.
 # A read-only mount wouldn't be enough: links in /proc, such as the runner's current folder,
 # lead to the files without that mount. So root takes the files over, except the logs that
@@ -160,18 +172,6 @@ outside="$(find "$runner" "$externals" "${skip_logs[@]}" -type l -exec readlink 
 ')" || fail "could not check the links in the runner's folder"
 [[ -z "$outside" ]] || fail "the runner's folder has links to other places: ${outside%%$'\n'*}"
 
-# These can run as root for every user, to mount something on a folder that the user can
-# write to. The home folder above the runner is such a folder, and a mount on it would
-# cover the runner's folder. fusermount is a link to fusermount3, unless the older fuse
-# package is installed. mount, umount and mount.cifs can run as root too, but let users
-# mount only what /etc/fstab allows.
-for name in fusermount3 fusermount ntfs-3g; do
-  helper="/usr/bin/$name"
-  [[ -e "$helper" ]] || continue
-  as_root /usr/bin/chmod u-s "$helper" || fail "could not turn off mounts through $name"
-  [[ ! -u "$helper" ]] || fail "$name still runs as root"
-done
-
 # The images let everyone write to hundreds of thousands of files in /usr and /opt,
 # and to a few in /var/lib/gems.
 # Changing all their permissions takes minutes; a read-only mount takes no time.
@@ -186,9 +186,9 @@ for dir in "${folders[@]}"; do
 done
 
 # Root services that a job doesn't need. The images have different ones, so a name that
-# isn't there is fine. Some of these start again on demand, through D-Bus or a socket.
+# isn't there is fine. Some of these start again on demand, through D-Bus, a path, or a socket.
 unneeded=(
-  ModemManager.service accounts-daemon.service acpid.service acpid.socket
+  ModemManager.service accounts-daemon.service acpid.path acpid.service acpid.socket
   apport-autoreport.path 'autovt@*.service' avahi-daemon.service avahi-daemon.socket
   chrony.service cron.service fwupd.service 'getty@*.service' haveged.service 'hv-*-daemon.service'
   irqbalance.service iscsid.service iscsid.socket lxd-installer.socket multipathd.service
@@ -211,7 +211,8 @@ allowed_services=(
   systemd-timesyncd.service systemd-tmpfiles-clean.service systemd-udevd.service
   systemd-userdbd.service walinuxagent.service
 )
-# The sockets of D-Bus and systemd. Matched strictly so wildcards cannot cross '/'.
+# The sockets of D-Bus, dhcpcd's unprivileged status socket, and systemd.
+# Matched strictly so wildcards cannot cross '/'.
 is_allowed_socket() {
   local path="$1"
   case "$path" in
@@ -266,26 +267,6 @@ done
 if ((${#still_active[@]})); then
   as_root /usr/bin/systemctl stop "${still_active[@]}" || fail "could not stop the unneeded services"
 fi
-# A stopped socket unit leaves its file behind, which would look like an open socket.
-leftovers=()
-for unit in docker.socket podman.socket "${units[@]}"; do
-  [[ "$unit" == *.socket ]] || continue
-  paths="$(systemctl show -P Listen "$unit")" || fail "could not find the socket files of $unit"
-  while read -r path; do
-    case "$path" in
-      /run/*' (Stream)' | /run/*' (Datagram)' | /run/*' (SequentialPacket)')
-        leftovers+=("${path% (*)}")
-        ;;
-      'Stream: /run/'* | 'Datagram: /run/'* | 'SequentialPacket: /run/'*)
-        leftovers+=("${path#*: }")
-        ;;
-    esac
-  done <<<"$paths"
-done
-[[ ! -S /run/multipathd.socket ]] || leftovers+=(/run/multipathd.socket)
-if ((${#leftovers[@]})); then
-  as_root /usr/bin/rm -f -- "${leftovers[@]}" || fail "could not remove the files of stopped sockets"
-fi
 # Masking keeps a service from starting again. It comes after the stop, because systemd
 # forgets how to stop a masked service. An alias is only another name for a listed unit.
 # A name with nothing after the @ is a template. Masking it, under each of its names, stops
@@ -298,6 +279,46 @@ while read -r unit state _; do
     masked+=("$unit")
   fi
 done <<<"$loaded"$'\n'"$installed"
+# Preinstalled D-Bus system services can be started on demand through /run/dbus/system_bus_socket.
+# Mask any SystemdService target outside allowed_services, resolving aliases first.
+if compgen -G '/usr/share/dbus-1/system-services/*.service' >/dev/null; then
+  while read -r svc; do
+    [[ -n "$svc" ]] || continue
+    state="$(systemctl show -P LoadState "$svc")" || fail "could not inspect D-Bus service $svc"
+    [[ "$state" != not-found ]] || continue
+    resolved="$(systemctl show -P Id "$svc")" || fail "could not inspect D-Bus service $svc"
+    [[ -n "$resolved" ]] || resolved="$svc"
+    if ! matches "$resolved" "${allowed_services[@]}" && ! matches "$resolved" "${masked[@]}"; then
+      masked+=("$resolved")
+    fi
+  done < <(awk -F= '$1 == "SystemdService" && $2 != "" { print $2 }' /usr/share/dbus-1/system-services/*.service)
+  wait "$!" || fail "could not list the D-Bus system services"
+fi
+# A stopped socket unit leaves its file behind, which would look like an open socket.
+# Inspect Listen before masking, because systemd returns nothing for a masked unit.
+leftovers=()
+for unit in docker.socket podman.socket "${units[@]}" "${masked[@]}"; do
+  [[ "$unit" == *.socket ]] || continue
+  paths="$(systemctl show -P Listen "$unit")" || fail "could not find the socket files of $unit"
+  while read -r path; do
+    case "$path" in
+      /run/*' (Stream)' | /run/*' (Datagram)' | /run/*' (SequentialPacket)' | \
+      /var/run/*' (Stream)' | /var/run/*' (Datagram)' | /var/run/*' (SequentialPacket)')
+        socket_path="${path% (*)}"
+        leftovers+=("${socket_path#/var}")
+        ;;
+      'Stream: /run/'* | 'Datagram: /run/'* | 'SequentialPacket: /run/'* | \
+      'Stream: /var/run/'* | 'Datagram: /var/run/'* | 'SequentialPacket: /var/run/'*)
+        socket_path="${path#*: }"
+        leftovers+=("${socket_path#/var}")
+        ;;
+    esac
+  done <<<"$paths"
+done
+[[ ! -S /run/multipathd.socket ]] || leftovers+=(/run/multipathd.socket)
+if ((${#leftovers[@]})); then
+  as_root /usr/bin/rm -f -- "${leftovers[@]}" || fail "could not remove the files of stopped sockets"
+fi
 if ((${#masked[@]})); then
   as_root /usr/bin/systemctl mask --runtime "${masked[@]}" || fail "could not keep the unneeded services from starting"
 fi

@@ -4,7 +4,7 @@ This page lists the root services and sockets that the action closes and keeps. 
 
 ## What stops
 
-The runner images start root services that a job doesn't need. The action stops the ones below that are present, and masks them until the machine restarts, so that nothing can start them again. It also removes the files of the sockets it stopped.
+The runner images start root services that a job doesn't need. The action stops the ones below that are present, and masks them until the machine restarts, so that nothing can start them again. It also masks any preinstalled D-Bus system service target outside the allowed list, and removes the files of stopped sockets.
 
 | Purpose | Units |
 |---|---|
@@ -13,10 +13,10 @@ The runner images start root services that a job doesn't need. The action stops 
 | Logins | `ssh`, `sshd-unix-local.socket`, `sshd-vsock.socket`, `getty@*` and its other name `autovt@*`, `serial-getty@*`, `accounts-daemon` |
 | Permissions | `polkit`, `polkit-agent-helper.socket` |
 | Packages and firmware | `snapd`, `lxd-installer.socket`, `packagekit`, `fwupd` |
-| Hardware and disks | `ModemManager`, `multipathd`, `iscsid`, `udisks2`, `upower`, `acpid`, `irqbalance`, `haveged` |
+| Hardware and disks | `ModemManager`, `multipathd`, `iscsid`, `udisks2`, `upower`, `acpid` and `acpid.path`, `irqbalance`, `haveged` |
 | Virtual machine tools | `hv-*-daemon`, such as `hv-kvp-daemon`, `open-vm-tools`, `vgauth` |
-| Network extras | `networkd-dispatcher`, `avahi-daemon`, `rpcbind`, `wpa_supplicant` |
-| Other | `php*-fpm`, `rsyslog` and `syslog.socket`, `chrony`, `uuidd` |
+| Network extras | `netavark-dhcp-proxy`, `networkd-dispatcher`, `avahi-daemon`, `rpcbind`, `wpa_supplicant` |
+| Other | `php*-fpm`, `rsyslog` and `syslog.socket`, `chrony`, `systemd-fsckd`, `systemd-timedated`, `uuidd` |
 
 Where a service also has a socket unit of the same name, that stops too. The system journal still works without `rsyslog`. Without `chrony`, nothing corrects the clock during the rest of the job, unless `systemd-timesyncd` runs.
 
@@ -33,9 +33,10 @@ Where a service also has a socket unit of the same name, that stops too. The sys
 | Allowed sockets in `/run` | Owner |
 |---|---|
 | `/run/dbus/system_bus_socket` | D-Bus |
+| `/run/dhcpcd/*.unpriv.sock` | `dhcpcd` (unprivileged status socket) |
 | `/run/systemd/notify` | systemd |
 | `/run/systemd/journal/dev-log`, `socket` and `stdout` in the same folder | The system journal |
-| `io.systemd.*` in `/run/systemd`, the folders below it, and `/run/udev` | systemd, including its name resolver |
+| `io.systemd.*` in `/run/systemd`, one folder below it, and `/run/udev` | systemd, including its name resolver |
 | Those in `/run/user/<user ID>` that belong to the job's user | The user's own services |
 
 Other `systemd-*` services, such as `systemd-machined`, aren't allowed.
@@ -50,4 +51,4 @@ After stopping the services, the action checks what is left. It fails the job an
 
 It also fails if it can't stop or mask a service, or can't list the services or sockets.
 
-The check recognizes services by name and sockets by path. It can't tell whether an earlier step gave its own service an allowed name. It doesn't look at sockets outside `/run`, sockets without a file, or network ports.
+The check recognizes services by name and sockets by path. It can't tell whether an earlier step gave its own service an allowed name. For D-Bus, it masks `SystemdService=` targets in `/usr/share/dbus-1/system-services/`; it doesn't inspect D-Bus services that start directly through `Exec=` without a systemd unit. It doesn't look at sockets outside `/run`, sockets without a file, or network ports.
